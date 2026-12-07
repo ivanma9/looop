@@ -142,7 +142,7 @@ The threshold sits in the gap between the two, with about a 0.10 margin, and giv
 
 ## Testing
 
-509 tests (399 server, 110 web), driven by the plan's assertions and written test-first. The critical refund guards were each proven by breaking the guard and watching a real refund get written:
+637 tests (453 server, 184 web), driven by the plan's assertions and written test-first. The critical refund guards were each proven by breaking the guard and watching a real refund get written:
 
 | Case | Expected |
 |---|---|
