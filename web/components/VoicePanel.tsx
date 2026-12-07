@@ -7,6 +7,20 @@ import { Icon } from "./icons";
 import { Suggestions } from "./Suggestions";
 import { Waveform, type WaveTone } from "./Waveform";
 
+const STATE_ANNOUNCEMENT: Record<VoiceController["state"], string> = {
+  idle: "",
+  user_speaking: "Listening.",
+  thinking: "The agent is thinking.",
+  agent_speaking: "The agent is speaking.",
+};
+
+/** What the big button does in each state, so its name never promises something else. */
+const CUT_IN: Record<Exclude<VoiceController["state"], "idle">, { label: string; caption: string }> = {
+  user_speaking: { label: "Stop talking", caption: "Stop" },
+  thinking: { label: "Cancel the answer", caption: "Cancel" },
+  agent_speaking: { label: "Interrupt the agent", caption: "Interrupt" },
+};
+
 /** The voice stage: waveform, what the agent is doing, one big button, and a way to say something without a microphone. */
 export function VoicePanel({
   voice,
@@ -31,6 +45,7 @@ export function VoicePanel({
   const live = voice.kind === "realtime";
   const tone: WaveTone = voice.state === "user_speaking" ? "user" : voice.state === "agent_speaking" ? "agent" : "idle";
   const canCutIn = voice.state !== "idle";
+  const action = voice.state !== "idle" ? CUT_IN[voice.state] : live ? { label: "Microphone is live", caption: "Live" } : { label: "Say it", caption: "Say it" };
 
   const headline =
     voice.status === "starting"
@@ -65,6 +80,9 @@ export function VoicePanel({
   return (
     <section aria-label="Voice" className="space-y-3">
       <div className="rounded-[18px] border border-line bg-surface px-4 pb-3 pt-3">
+        <p role="status" className="sr-only">
+          {STATE_ANNOUNCEMENT[voice.state]}
+        </p>
         <Waveform levelRef={voice.levelRef} tone={tone} />
         <p className="mt-1 text-center text-[14.5px] text-ink-2">{headline}</p>
       </div>
@@ -75,7 +93,7 @@ export function VoicePanel({
             type="button"
             disabled={!ready || (live && !canCutIn)}
             onClick={canCutIn ? voice.interrupt : say}
-            aria-label={canCutIn ? "Interrupt the agent" : "Say it"}
+            aria-label={action.label}
             className={`grid size-14 place-items-center rounded-full ${
               canCutIn ? "border border-danger/50 bg-danger-soft text-danger" : "bg-accent-fill text-on-accent hover:brightness-110"
             } disabled:bg-sunken disabled:text-ink-3`}
@@ -83,7 +101,7 @@ export function VoicePanel({
             <Icon name={canCutIn ? "stop" : "mic"} size={24} />
           </button>
           <span className="text-[12.5px] text-ink-2" aria-hidden="true">
-            {canCutIn ? "Interrupt" : live ? "Live" : "Say it"}
+            {action.caption}
           </span>
         </div>
 

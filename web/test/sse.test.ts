@@ -1,5 +1,5 @@
 import type { AgentEvent } from "@looop/shared";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createSseParser, parseAgentEvent, readAgentEvents, streamTurn, TurnHttpError } from "../lib/sse";
 
 const status: AgentEvent = { type: "status", turnId: "t1", at: 1, label: "Checking the account…" };
@@ -117,6 +117,18 @@ describe("readAgentEvents", () => {
   });
 });
 
+describe("readAgentEvents activity", () => {
+  it("reports every chunk, including comment-only keep-alive pings that carry no event", async () => {
+    const bytes = new TextEncoder().encode(`: ping\n\n: ping\n\n${wire(status)}`);
+    const onActivity = vi.fn();
+
+    const events = await collect(readAgentEvents(byteStream(bytes, [8, 16]), onActivity));
+
+    expect(events).toEqual([status]);
+    expect(onActivity).toHaveBeenCalledTimes(3);
+  });
+});
+
 describe("streamTurn", () => {
   const body = { text: "hello", mode: "text" } as const;
   const respond = (init: ResponseInit, payload: BodyInit | null) => async () => new Response(payload, init);
@@ -135,6 +147,15 @@ describe("streamTurn", () => {
     expect(seen?.init.method).toBe("POST");
     expect(JSON.parse(String(seen?.init.body))).toEqual(body);
     expect(new Headers(seen?.init.headers).get("content-type")).toBe("application/json");
+  });
+
+  it("tells the caller about activity, so a quiet connection can be told from a stalled one", async () => {
+    const onActivity = vi.fn();
+    const fetchImpl: typeof fetch = async () => new Response(`: ping\n\n${wire(status)}`, { status: 200 });
+
+    await collect(streamTurn("http://api.test/t", body, { fetchImpl, onActivity }));
+
+    expect(onActivity).toHaveBeenCalled();
   });
 
   it("throws TurnHttpError carrying the server's error body on a 429", async () => {

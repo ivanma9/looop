@@ -67,6 +67,7 @@ const RefundResult = z.discriminatedUnion("status", [
   z.object({ status: z.literal("issued"), refundId: z.string(), orderId: z.string(), amountCents: z.number() }),
   z.object({ status: z.literal("denied"), reason: RefundDenialReason }),
 ]);
+const TicketResult = z.object({ ticketId: z.string() });
 type Search = z.infer<typeof SearchResult>;
 type Refund = z.infer<typeof RefundResult>;
 
@@ -75,6 +76,7 @@ interface Ran {
   verify: Result<z.infer<typeof VerifyResult>>;
   search: Result<Search>;
   refund: Result<Refund>;
+  ticket: Result<z.infer<typeof TicketResult>>;
 }
 
 const Note = z.object({ customer: Customer.nullable().default(null), escalated: z.boolean().default(false) });
@@ -111,10 +113,10 @@ function parseResult<S extends z.ZodType>(block: Anthropic.Beta.BetaToolResultBl
 }
 
 /** The latest user text, and which tools already ran (and how) since it. */
-function readTurn(messages: Message[]): { text: string; ran: Ran } {
+function readTurn(messages: Message[]): { text: string; ran: Ran; offered: boolean } {
   const start = messages.findLastIndex((m) => m.role === "user" && textOf(m) !== "");
-  const ran: Ran = { verify: undefined, search: undefined, refund: undefined };
-  if (start < 0) return { text: "", ran };
+  const ran: Ran = { verify: undefined, search: undefined, refund: undefined, ticket: undefined };
+  if (start < 0) return { text: "", ran, offered: false };
 
   const names = new Map<string, string>();
   for (const m of messages.slice(start + 1)) {
@@ -132,11 +134,17 @@ function readTurn(messages: Message[]): { text: string; ran: Ran } {
           case "issue_refund":
             ran.refund = parseResult(b, RefundResult);
             break;
+          case "create_escalation_ticket":
+            ran.ticket = parseResult(b, TicketResult);
+            break;
         }
       }
     }
   }
-  return { text: textOf(messages[start]!).slice(0, MAX_TEXT), ran };
+  // Did the assistant's previous message offer a human? Only then is a bare "yes" an escalation.
+  const before = messages[start - 1];
+  const offered = before?.role === "assistant" && /human agent/i.test(textOf(before));
+  return { text: textOf(messages[start]!).slice(0, MAX_TEXT), ran, offered };
 }
 
 // --- intent ----------------------------------------------------------------------------------
@@ -148,6 +156,9 @@ const POLICY_WORDS = /\b(?:policy|policies|how long|how many|how much|how soon|w
 const INFO_QUESTION = /^\s*(?:what|how|when|where|which|who|why|is|are|do|does|can|could|will|would|should|am)\b/i;
 const TOPIC =
   /\b(?:policy|policies|sla|plans?|billing|invoices?|cancel\w*|upgrade|downgrade|password|log\s?in|sign\s?in|2fa|sync\w*|slow|performance|errors?|crash\w*|outage|privacy|security|support|pricing|price|subscription|contract|data|account)\b/i;
+const WANTS_HUMAN =
+  /\bescalat\w*|\b(?:talk|speak|chat|connect|transfer)\b[^.?!]{0,30}\b(?:person|human|agent|representative|someone|manager)\b|\b(?:human|live|real)\s+(?:agent|person)\b/i;
+const AFFIRMATIVE = /^\s*(?:yes|yeah|yep|yup|sure|ok(?:ay)?|please do|do it)\b[\s.!,]*(?:please)?[\s.!]*$/i;
 const GREETING = /^\s*(?:hi|hello|hey|howdy|yo|good\s+(?:morning|afternoon|evening)|thanks|thank\s+you)\b/i;
 
 const say = (text: string): Plan => ({ text });
@@ -155,8 +166,19 @@ const call = (name: ToolName, input: unknown): Plan => ({ text: PREAMBLE[name], 
 
 export function planStep(req: ModelRequest): Plan {
   const note = readNote(req.sessionNote);
-  const { text, ran } = readTurn(req.messages);
-  if (ran.verify === null || ran.search === null || ran.refund === null) return say(TOOL_FAILED);
+  const { text, ran, offered } = readTurn(req.messages);
+  if (ran.verify === null || ran.search === null || ran.refund === null || ran.ticket === null) return say(TOOL_FAILED);
+  if (ran.ticket) return say(ticketConfirmation(ran.ticket.ticketId));
+
+  if (WANTS_HUMAN.test(text) || (offered && AFFIRMATIVE.test(text))) {
+    if (note.escalated) return say(ESCALATED);
+    return call("create_escalation_ticket", {
+      reason: "Customer asked for a human agent",
+      // A fixed summary, like REFUND_REASON: no raw user text in the stored ticket.
+      summary: `Customer asked to speak to a human agent.${note.customer ? ` Verified as ${note.customer.name} (${note.customer.tier} plan).` : ""}`,
+      priority: "normal",
+    });
+  }
 
   const verifiedNow = ran.verify?.verified === true ? ran.verify : null;
   const customer = verifiedNow ?? note.customer;
@@ -200,6 +222,10 @@ export function planStep(req: ModelRequest): Plan {
   }
   return say(HELP);
 }
+
+// Three short sentences, each backed by the tool output ({ticketId, status: "open"}) so the grounding check passes.
+const ticketConfirmation = (id: string) =>
+  `I've passed this to a human agent. Your ticket is ${id} and its status is open. They'll follow up with you directly.`;
 
 function askForDetails(email?: string, orderId?: string): string {
   const missing = [!email && "the email address on your account", !orderId && "your order number"].filter(Boolean).join(" and ");

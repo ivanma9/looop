@@ -1,5 +1,5 @@
 import type Anthropic from "@anthropic-ai/sdk";
-import type { PolicyHit } from "@looop/shared";
+import type { PolicyHit, Usage } from "@looop/shared";
 
 export interface ModelRequest {
   system: string;
@@ -25,6 +25,8 @@ export class ModelError extends Error {
     readonly kind: ModelErrorKind,
     message: string,
     readonly retryAfterMs?: number,
+    /** Real tokens a call spent before it failed (e.g. a grounding verdict that could not be used). */
+    readonly usage?: Usage,
   ) {
     super(message);
     this.name = "ModelError";
@@ -36,6 +38,8 @@ export interface GroundingVerdict {
   /** Supported claims / claims; 1 when the answer makes no claims. */
   ratio: number;
   unsupported: string[];
+  /** Tokens the check itself spent; only a model-backed checker has any. */
+  usage?: Usage;
 }
 
 export interface GroundingChecker {

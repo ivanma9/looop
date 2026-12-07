@@ -73,8 +73,9 @@ export function createSimulatedTransport(bridge: VoiceBridge, options: { random?
   }
 
   /** Speaks as the agent. Returns false if the user cut it off (bargeIn has already reported that). */
-  async function speakAsAgent(text: string, messageId: string | null): Promise<boolean> {
+  async function speakAsAgent(text: string, messageId: string | null, onStart: () => void): Promise<boolean> {
     setState("agent_speaking");
+    onStart();
     const speech = speak(text, AGENT_WORDS_PER_SECOND, (heard) =>
       bus.emit("agentTranscript", { messageId, text: heard, final: false }),
     );
@@ -106,6 +107,7 @@ export function createSimulatedTransport(bridge: VoiceBridge, options: { random?
     setState("user_speaking");
     userSpeech = speak(text, USER_WORDS_PER_SECOND, (heard) => bus.emit("userTranscript", { text: heard, final: false }));
     if (!(await userSpeech.finished) || stale()) return;
+    const speechEndedAt = Date.now();
     userSpeech = null;
     await sleep(END_OF_SPEECH_MS);
     if (stale()) return;
@@ -115,22 +117,25 @@ export function createSimulatedTransport(bridge: VoiceBridge, options: { random?
 
     // The backend starts the moment end-of-speech is detected; the filler covers its latency.
     let answerReady = false;
-    const answerPending = bridge.runTurn(text).then(
+    const answerPending = bridge.runTurn(text, { speechEndedAt }).then(
       (answer) => ((answerReady = true), answer),
       () => ((answerReady = true), null),
     );
 
+    const mark = (kind: "filler" | "answer") => () => bus.emit("latency", { speechEndedAt, kind, at: Date.now() });
+
     await sleep(FILLER_DELAY_MS.min + random() * (FILLER_DELAY_MS.max - FILLER_DELAY_MS.min));
-    if (!stale() && (await speakAsAgent(FILLER_TEXT, null)) && !answerReady) setState("thinking");
+    // A filler that would start after the answer is ready only delays it.
+    if (!stale() && !answerReady && (await speakAsAgent(FILLER_TEXT, null, mark("filler"))) && !answerReady) setState("thinking");
 
     const answer = await answerPending;
     if (stale()) {
-      // The answer exists in history, but the user heard none of it.
-      if (answer?.messageId) bridge.reportInterrupt(answer.messageId, "");
+      // Leaving voice mode is a mode switch, not a barge-in: only a real one tells the server nothing was heard.
+      if (running && answer?.messageId) bridge.reportInterrupt(answer.messageId, "");
       return;
     }
     if (!answer) return setState("idle");
-    if (await speakAsAgent(answer.text, answer.messageId)) setState("idle");
+    if (await speakAsAgent(answer.text, answer.messageId, mark("answer"))) setState("idle");
   }
 
   return {
@@ -138,9 +143,15 @@ export function createSimulatedTransport(bridge: VoiceBridge, options: { random?
     start: async () => {
       running = true;
     },
+    // A mode switch, not a barge-in: whatever was in flight walks away without telling the server anything.
     stop() {
-      bargeIn();
       running = false;
+      epoch += 1;
+      userSpeech?.stop();
+      userSpeech = null;
+      agentSpeech?.speech.stop();
+      agentSpeech = null;
+      setState("idle");
     },
     say(text) {
       const utterance = text.trim();

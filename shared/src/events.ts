@@ -22,6 +22,7 @@ export const ErrorCode = z.enum([
   "tool_failed",
   "budget_exhausted",
   "step_limit",
+  "turn_limit",
   "internal",
 ]);
 export type ErrorCode = z.infer<typeof ErrorCode>;

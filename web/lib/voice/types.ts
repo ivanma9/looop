@@ -30,12 +30,27 @@ export class VoiceTransportError extends Error {
   }
 }
 
+/** Where in a voice exchange the first sound of the agent was heard, measured from the end of the customer's speech. */
+export interface VoiceLatencyMark {
+  /** When the customer stopped talking; it also identifies the turn (see `VoiceTurnMeta`). */
+  speechEndedAt: number;
+  /** `filler` is "One moment, let me check."; `answer` is the backend answer read out. */
+  kind: "filler" | "answer";
+  /** When that audio started. */
+  at: number;
+}
+
+export interface VoiceTurnMeta {
+  speechEndedAt: number;
+}
+
 export interface VoiceEvents {
   state: VoiceState;
   userTranscript: UserTranscript;
   agentTranscript: AgentTranscript;
   /** Loudness of whoever is speaking, 0..1. */
   level: number;
+  latency: VoiceLatencyMark;
   error: VoiceError;
 }
 
@@ -48,7 +63,7 @@ export interface SpokenAnswer {
 /** The transport's only way into the app: it never touches React state or the HTTP API itself. */
 export interface VoiceBridge {
   /** Runs one backend turn in voice mode and resolves with the text to speak (null if the turn failed). */
-  runTurn(text: string): Promise<SpokenAnswer | null>;
+  runTurn(text: string, meta?: VoiceTurnMeta): Promise<SpokenAnswer | null>;
   /** Tells the backend what the user actually heard before cutting the agent off. */
   reportInterrupt(messageId: string, spokenText: string): void;
 }

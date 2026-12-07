@@ -38,16 +38,16 @@ async function request<S extends z.ZodType>(path: string, schema: S, init: Reque
 
 export const createSession = () => request("/api/sessions", CreateSessionResponse, { method: "POST" });
 
-export const getSession = (id: string) => request(`/api/sessions/${id}`, SessionView);
+export const getSession = (id: string) => request(`/api/sessions/${encodeURIComponent(id)}`, SessionView);
 
 export const getDemoCustomers = () => request("/api/demo/customers", z.array(DemoCustomer));
 
 export async function putChaos(id: string, config: ChaosConfig): Promise<void> {
-  await request(`/api/sessions/${id}/chaos`, z.unknown(), { method: "PUT", body: JSON.stringify(config) });
+  await request(`/api/sessions/${encodeURIComponent(id)}/chaos`, z.unknown(), { method: "PUT", body: JSON.stringify(config) });
 }
 
 export async function postInterrupt(id: string, body: InterruptBody): Promise<void> {
-  await request(`/api/sessions/${id}/interrupt`, z.unknown(), { method: "POST", body: JSON.stringify(body) });
+  await request(`/api/sessions/${encodeURIComponent(id)}/interrupt`, z.unknown(), { method: "POST", body: JSON.stringify(body) });
 }
 
 /** A short-lived Realtime key, or null when the server runs simulated voice (501 voice_simulated). */

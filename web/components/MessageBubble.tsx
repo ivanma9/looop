@@ -2,7 +2,7 @@
 
 import { memo } from "react";
 import { formatPercent } from "@/lib/format";
-import type { ChatMessage } from "@/lib/turn-reducer";
+import { retractionLabel, type ChatMessage } from "@/lib/turn-reducer";
 import { Icon, Spinner } from "./icons";
 
 /** One message in the thread. `liveText` replaces the text while a voice agent is still speaking it. */
@@ -12,7 +12,7 @@ export const MessageBubble = memo(function MessageBubble({ message, liveText }: 
 
 function UserBubble({ message }: { message: ChatMessage }) {
   return (
-    <div className="enter flex justify-end">
+    <div className="enter flex flex-col items-end gap-1">
       <p
         data-pending={message.pending}
         className="max-w-[min(34rem,90%)] whitespace-pre-wrap break-words rounded-[18px] rounded-br-[6px] bg-accent-soft px-4 py-2.5 text-[15.5px] leading-[1.55] data-[pending=true]:opacity-70"
@@ -25,6 +25,12 @@ function UserBubble({ message }: { message: ChatMessage }) {
         )}
         {message.text}
       </p>
+      {message.status === "failed" && (
+        <p className="flex items-center gap-1 text-[13px] text-danger">
+          <Icon name="alert" size={13} />
+          Not sent
+        </p>
+      )}
     </div>
   );
 }
@@ -99,13 +105,13 @@ function ReplyFooter({ message }: { message: ChatMessage }) {
         <div className="mt-2 space-y-2">
           <p className="flex items-center gap-1.5 text-[13.5px] font-medium text-danger">
             <Icon name="alert" size={15} />
-            Retracted: not supported by policy
+            {retractionLabel(message.retraction?.reason)}
           </p>
           {message.retraction && (
             <details className="text-[13.5px] text-ink-2">
               <summary className="-mx-1 w-fit rounded px-1 hover:bg-sunken">What was pulled, and why</summary>
               <div className="mt-1.5 space-y-1.5">
-                <p>{message.retraction.reason}</p>
+                <p>{message.retraction.reason === "check_unavailable" ? "The check could not run, so the draft was held back." : message.retraction.reason}</p>
                 <p className="whitespace-pre-wrap break-words text-ink-3 line-through decoration-danger/60">{message.retraction.draft}</p>
               </div>
             </details>

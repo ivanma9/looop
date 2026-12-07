@@ -237,22 +237,29 @@ describe("ClaudeGroundingChecker (fake SDK)", () => {
     return { sdk: { messages: { parse } } as unknown as Anthropic, parse };
   }
   const evidence = { chunks: [REFUND_HIT], toolOutputs: [ISSUED] };
+  const usage = { input_tokens: 900, output_tokens: 40, cache_creation_input_tokens: 100, cache_read_input_tokens: 50 };
   const parsed = (supported: boolean, unsupported_sentences: string[]) => ({
     stop_reason: "end_turn",
     parsed_output: { supported, unsupported_sentences },
+    usage,
   });
   const run = (sdk: Anthropic, answer = "A. B. C. D.", s: AbortSignal = signal()) =>
     new ClaudeGroundingChecker(sdk).check(answer, evidence, s);
 
   it("a supported answer is grounded with ratio 1", async () => {
     const { sdk, parse } = fakeParse(parsed(true, []));
-    expect(await run(sdk)).toEqual({ grounded: true, ratio: 1, unsupported: [] });
+    expect(await run(sdk)).toEqual({
+      grounded: true,
+      ratio: 1,
+      unsupported: [],
+      usage: { inputTokens: 1000, outputTokens: 40, cacheReadTokens: 50, estimated: false },
+    });
     expect(parse).toHaveBeenCalledTimes(1);
   });
 
   it("lists the unsupported sentences and scales the ratio by the answer's sentence count", async () => {
     const verdict = await run(fakeParse(parsed(false, ["C."])).sdk);
-    expect(verdict).toEqual({ grounded: false, ratio: 0.75, unsupported: ["C."] });
+    expect(verdict).toMatchObject({ grounded: false, ratio: 0.75, unsupported: ["C."] });
   });
 
   it("is not grounded when the model says unsupported even if it lists no sentence", async () => {
@@ -263,14 +270,22 @@ describe("ClaudeGroundingChecker (fake SDK)", () => {
     expect(await run(fakeParse(parsed(true, ["B."])).sdk)).toMatchObject({ grounded: false, unsupported: ["B."] });
   });
 
-  it("fails closed on a refusal, a missing parsed_output or a parse failure", async () => {
-    const closed = { grounded: false, ratio: 0 };
-    expect(await run(fakeParse({ stop_reason: "refusal", parsed_output: null }).sdk)).toMatchObject(closed);
+  it("cannot tell on a refusal, truncated or missing output or a parse failure: unavailable, so nothing is retracted", async () => {
+    const cannotTell = { kind: "unavailable" };
+    await expect(run(fakeParse({ stop_reason: "refusal", parsed_output: null, usage }).sdk)).rejects.toMatchObject(cannotTell);
     // a refusal that still carries a plausible "all good" verdict must not be believed
     const believable = { supported: true, unsupported_sentences: [] };
-    expect(await run(fakeParse({ stop_reason: "refusal", parsed_output: believable }).sdk)).toMatchObject(closed);
-    expect(await run(fakeParse({ stop_reason: "end_turn", parsed_output: null }).sdk)).toMatchObject(closed);
-    expect(await run(fakeParse(new Anthropic.AnthropicError("Failed to parse structured output")).sdk)).toMatchObject(closed);
+    await expect(run(fakeParse({ stop_reason: "refusal", parsed_output: believable, usage }).sdk)).rejects.toMatchObject(cannotTell);
+    await expect(run(fakeParse({ stop_reason: "max_tokens", parsed_output: null, usage }).sdk)).rejects.toMatchObject(cannotTell);
+    await expect(run(fakeParse({ stop_reason: "end_turn", parsed_output: null, usage }).sdk)).rejects.toMatchObject(cannotTell);
+    await expect(run(fakeParse(new Anthropic.AnthropicError("Failed to parse structured output")).sdk)).rejects.toMatchObject(cannotTell);
+    await expect(run(fakeParse(new Anthropic.AnthropicError("Failed to parse structured output")).sdk)).rejects.toBeInstanceOf(ModelError);
+  });
+
+  it("keeps the real usage on the 'couldn't tell' error", async () => {
+    const expected = { inputTokens: 1000, outputTokens: 40, cacheReadTokens: 50, estimated: false };
+    await expect(run(fakeParse({ stop_reason: "refusal", parsed_output: null, usage }).sdk)).rejects.toMatchObject({ usage: expected });
+    await expect(run(fakeParse({ stop_reason: "max_tokens", parsed_output: null, usage }).sdk)).rejects.toMatchObject({ usage: expected });
   });
 
   it("surfaces API failures as ModelErrors instead of guessing a verdict", async () => {
@@ -289,7 +304,7 @@ describe("ClaudeGroundingChecker (fake SDK)", () => {
     const [params, options] = parse.mock.calls[0]! as [Record<string, any>, unknown];
     expect(params).toMatchObject({
       model: config.CLAUDE_MODEL,
-      max_tokens: 1024,
+      max_tokens: 4096,
       output_config: { format: { type: "json_schema" } },
     });
     expect(params.messages).toEqual([

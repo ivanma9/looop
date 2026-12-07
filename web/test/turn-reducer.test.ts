@@ -1,6 +1,6 @@
 import type { AgentEvent, SessionView } from "@looop/shared";
 import { describe, expect, it } from "vitest";
-import { applyEvent, consoleReducer, initialConsoleState, type ConsoleState } from "../lib/turn-reducer";
+import { applyEvent, consoleReducer, firstAudioMs, initialConsoleState, retractionLabel, type ConsoleAction, type ConsoleState } from "../lib/turn-reducer";
 import {
   checking,
   delta,
@@ -18,6 +18,9 @@ import {
 
 const play = (...events: AgentEvent[]): ConsoleState => events.reduce(applyEvent, initialConsoleState);
 const assistant = (state: ConsoleState) => state.messages.filter((m) => m.role === "assistant");
+const liveVoice: ConsoleState = { ...initialConsoleState, voiceLive: true };
+const submit = (state: ConsoleState, localId: string, text: string, extra: Partial<Extract<ConsoleAction, { type: "user.submitted" }>> = {}) =>
+  consoleReducer(state, { type: "user.submitted", localId, text, mode: "text", at: 1, ...extra });
 
 describe("answer lifecycle", () => {
   it("collapses deltas and the final event into one final assistant message with citations", () => {
@@ -273,7 +276,7 @@ describe("failures outside the event stream", () => {
   it("closes the running turn and shows a connection-lost notice", () => {
     const midStream = play(started(), toolStarted(), delta("Let me che"));
 
-    const state = consoleReducer(midStream, { type: "connection.lost", at: 9_000 });
+    const state = consoleReducer(midStream, { type: "connection.lost", at: 9_000, turnId: "turn-1", localId: "l1" });
 
     expect(state.notice).toMatchObject({ code: "connection_lost", retryable: true });
     expect(state.busy).toBe(false);
@@ -295,6 +298,7 @@ describe("failures outside the event stream", () => {
 
     const state = consoleReducer(sent, {
       type: "request.failed",
+      localId: "l1",
       notice: { code: "rate_limited", message: "Too many turns.", retryable: true, retryAfterMs: 4_000, at: 100 },
     });
 
@@ -336,12 +340,19 @@ describe("session restore", () => {
 });
 
 describe("voice", () => {
-  const speaking = play(started({ mode: "voice" }), final({ text: "Your refund of $120 was issued today." }));
+  // A live voice transport owns the turn, so its answer waits to be spoken.
+  const speaking = [started({ mode: "voice" }), final({ text: "Your refund of $120 was issued today." })].reduce(applyEvent, liveVoice);
 
   it("truncates an interrupted answer to what was heard and marks it interrupted", () => {
     const state = consoleReducer(speaking, { type: "voice.interrupted", messageId: "a1", spokenText: "Your refund of $120" });
 
     expect(assistant(state)[0]).toMatchObject({ status: "interrupted", text: "Your refund of $120" });
+  });
+
+  it("reveals an answer once its audio finished, even if no caption ever showed it", () => {
+    const state = consoleReducer(speaking, { type: "voice.spoken", messageId: "a1" });
+
+    expect(assistant(state)[0]).toMatchObject({ withheld: false, status: "final", text: "Your refund of $120 was issued today." });
   });
 
   it("withholds a voice answer's text until the agent starts to speak it", () => {
@@ -374,5 +385,229 @@ describe("voice", () => {
 
     expect(agent.voice).toEqual({ user: "Hi, I'm", agent: { messageId: "a1", text: "Your refund" } });
     expect(consoleReducer(agent, { type: "voice.agent", speaking: null }).voice.agent).toBeNull();
+  });
+});
+
+describe("reducer guards", () => {
+  it("announces a check_unavailable retraction in human words, not the raw code", () => {
+    const state = play(started(), delta("Refunds take 30 days."), retracted({ reason: "check_unavailable", replacement: "Please try again." }));
+    expect(state.announcement).toMatch(/couldn't double-check/i);
+    expect(state.announcement).not.toContain("check_unavailable");
+    expect(retractionLabel("check_unavailable")).toBe("Not shown: couldn't double-check this answer");
+    expect(retractionLabel("unsupported claim")).toBe("Retracted: not supported by policy");
+  });
+
+  it("ignores checking, a second final and a retraction once the answer is final", () => {
+    const done = play(started(), delta("Pro customers get 30 days."), final());
+
+    for (const late of [checking(), final({ text: "Something else." }), retracted()]) {
+      expect(assistant(applyEvent(done, late))[0]).toMatchObject({ status: "final", text: "Pro customers get 30 days." });
+    }
+  });
+
+  it("ignores a late final after the answer was retracted", () => {
+    const state = applyEvent(play(started(), delta("bad"), retracted()), final({ text: "Original." }));
+
+    expect(assistant(state)[0]).toMatchObject({ status: "retracted" });
+  });
+
+  it("shows a tool step once when the same callId is announced twice", () => {
+    const state = play(started(), toolStarted(), toolStarted());
+
+    expect(state.turns[0].steps).toHaveLength(1);
+  });
+
+  it("stores a trace span once when the same spanId arrives twice", () => {
+    const state = play(started(), span(), span({ durationMs: 999 }));
+
+    expect(state.turns[0].spans).toHaveLength(1);
+    expect(state.turns[0].spans[0].durationMs).toBe(700);
+  });
+});
+
+describe("notices that are not turn failures", () => {
+  it("shows a notice without freeing the composer or touching the pending message", () => {
+    const sending = submit(initialConsoleState, "l1", "hi");
+
+    const state = consoleReducer(sending, {
+      type: "notice.shown",
+      notice: { code: "internal", message: "Could not update fault injection.", retryable: false, at: 5 },
+    });
+
+    expect(state.notice).toMatchObject({ code: "internal" });
+    expect(state.busy).toBe(true);
+    expect(state.messages[0]).toMatchObject({ pending: true, status: "final" });
+  });
+});
+
+describe("concurrent turns", () => {
+  const two = () => {
+    let state = submit(initialConsoleState, "l1", "first");
+    state = applyEvent(state, started({ turnId: "t1", userText: "first", userMessageId: "u1" }));
+    state = submit(state, "l2", "second");
+    return applyEvent(state, started({ turnId: "t2", userText: "second", userMessageId: "u2" }));
+  };
+
+  it("stays busy until the last turn finishes", () => {
+    const afterFirst = applyEvent(two(), finished({ turnId: "t1" }));
+    expect(afterFirst.busy).toBe(true);
+
+    expect(applyEvent(afterFirst, finished({ turnId: "t2" })).busy).toBe(false);
+  });
+
+  it("does not let one failed request free the composer while another turn runs", () => {
+    const state = consoleReducer(two(), {
+      type: "request.failed",
+      localId: "l1",
+      notice: { code: "internal", message: "", retryable: true, at: 9 },
+    });
+
+    expect(state.busy).toBe(true);
+  });
+
+  it("closes only the aborted turn and frees the composer once nothing else runs", () => {
+    const aborted = consoleReducer(two(), { type: "request.aborted", turnId: "t1", localId: "l1" });
+
+    expect(aborted.turns.map((t) => t.status)).toEqual(["finished", "running"]);
+    expect(aborted.busy).toBe(true);
+    expect(consoleReducer(aborted, { type: "request.aborted", turnId: "t2", localId: "l2" }).busy).toBe(false);
+  });
+
+  it("frees the composer when a request is aborted before its turn started", () => {
+    const state = consoleReducer(submit(initialConsoleState, "l1", "hi"), { type: "request.aborted", turnId: null, localId: "l1" });
+
+    expect(state.busy).toBe(false);
+    expect(state.messages[0]).toMatchObject({ pending: false, status: "failed" });
+  });
+
+  it("marks only the request's own pending message as not sent, never a newer utterance", () => {
+    // Supersede: the old turn's abort lands after the new utterance was submitted.
+    const state = submit(submit(initialConsoleState, "l1", "first"), "l2", "second");
+
+    const aborted = consoleReducer(state, { type: "request.aborted", turnId: null, localId: "l1" });
+    expect(aborted.messages.map((m) => [m.text, m.status, m.pending])).toEqual([
+      ["first", "failed", false],
+      ["second", "final", true],
+    ]);
+    const lost = consoleReducer(state, { type: "connection.lost", at: 1, turnId: null, localId: "l1" });
+    expect(lost.messages[1]).toMatchObject({ status: "final", pending: true });
+    const failed = consoleReducer(state, { type: "request.failed", localId: "l1", notice: { code: "internal", message: "", retryable: true, at: 1 } });
+    expect(failed.messages[1]).toMatchObject({ status: "final", pending: true });
+  });
+
+  it("never counts below zero", () => {
+    expect(consoleReducer(initialConsoleState, { type: "request.aborted", turnId: null, localId: "l1" }).busy).toBe(false);
+  });
+});
+
+describe("a message that never reached the server", () => {
+  const failed = () =>
+    consoleReducer(submit(initialConsoleState, "l1", "I want a refund"), {
+      type: "request.failed",
+      localId: "l1",
+      notice: { code: "internal", message: "", retryable: true, at: 3 },
+    });
+
+  it("is marked as not sent", () => {
+    expect(failed().messages[0]).toMatchObject({ role: "user", pending: false, status: "failed" });
+  });
+
+  it("is reused by a retry instead of adding a duplicate", () => {
+    const retried = submit(failed(), "l2", "I want a refund");
+
+    expect(retried.messages).toHaveLength(1);
+    expect(retried.messages[0]).toMatchObject({ pending: true, status: "final", key: "l1" });
+    expect(applyEvent(retried, started()).messages).toHaveLength(1);
+  });
+
+  it("does not swallow a different message", () => {
+    expect(submit(failed(), "l2", "Something else").messages).toHaveLength(2);
+  });
+
+  it("keeps a message the server did receive, even if the connection dropped later", () => {
+    const dropped = consoleReducer(play(started(), delta("Let me")), { type: "connection.lost", at: 9, turnId: "turn-1", localId: "l1" });
+
+    expect(dropped.messages[0]).toMatchObject({ status: "final", turnId: "turn-1" });
+  });
+});
+
+describe("withholding voice answers", () => {
+  it("shows a voice answer at once when no live transport owns the turn", () => {
+    const state = play(started({ mode: "voice" }), delta("Your refund"), final());
+
+    expect(assistant(state)[0].withheld).toBe(false);
+  });
+
+  it("stops withholding when the transport goes away mid-turn", () => {
+    const thinking = [started({ mode: "voice" })].reduce(applyEvent, liveVoice);
+    const left = consoleReducer(thinking, { type: "voice.settled" });
+
+    expect(assistant(applyEvent(left, final())).every((m) => !m.withheld)).toBe(true);
+  });
+
+  it("keeps a finished answer hidden while a live transport is about to speak it", () => {
+    const state = applyEvent(speakingReady(), finished());
+
+    expect(assistant(state)[0].withheld).toBe(true);
+  });
+
+  it("releases at turn.finished whatever no transport can speak", () => {
+    const failedTurn = [started({ mode: "voice" }), delta("Let me che"), errorEvent(), finished({ outcome: "failed" })].reduce(applyEvent, liveVoice);
+
+    expect(assistant(failedTurn).every((m) => !m.withheld)).toBe(true);
+  });
+
+  it("releases an answer at turn.finished when the transport is gone", () => {
+    const state = [started({ mode: "voice" }), final(), finished()].reduce(applyEvent, initialConsoleState);
+
+    expect(assistant(state)[0].withheld).toBe(false);
+  });
+
+  function speakingReady() {
+    return [started({ mode: "voice" }), final({ text: "Your refund was issued." })].reduce(applyEvent, liveVoice);
+  }
+});
+
+describe("voice latency", () => {
+  const spoken = () =>
+    [started({ mode: "voice" })].reduce(
+      applyEvent,
+      submit(liveVoice, "l1", "I want a refund", { mode: "voice", speechEndedAt: 5_000 }),
+    );
+
+  it("links the turn to the moment the customer stopped talking", () => {
+    expect(spoken().turns[0].speechEndedAt).toBe(5_000);
+  });
+
+  it("measures speech end to filler and to answer audio, keeping the first reading of each", () => {
+    let state = consoleReducer(spoken(), { type: "voice.latency", speechEndedAt: 5_000, kind: "filler", at: 5_850 });
+    state = consoleReducer(state, { type: "voice.latency", speechEndedAt: 5_000, kind: "answer", at: 9_000 });
+    state = consoleReducer(state, { type: "voice.latency", speechEndedAt: 5_000, kind: "answer", at: 9_500 });
+
+    expect(state.voiceLatency[5_000]).toEqual({ fillerMs: 850, answerMs: 4_000 });
+    expect(firstAudioMs(state.voiceLatency[5_000])).toBe(850);
+  });
+
+  it("uses the answer when no filler was spoken, and nothing when no audio played", () => {
+    expect(firstAudioMs({ fillerMs: null, answerMs: 4_000 })).toBe(4_000);
+    expect(firstAudioMs({ fillerMs: null, answerMs: null })).toBeNull();
+  });
+
+  it("does not report a negative wait if clocks disagree", () => {
+    const state = consoleReducer(initialConsoleState, { type: "voice.latency", speechEndedAt: 5_000, kind: "filler", at: 4_900 });
+
+    expect(state.voiceLatency[5_000].fillerMs).toBe(0);
+  });
+});
+
+describe("slow streams", () => {
+  it("flags a stalled turn and clears the flag when it ends or fails", () => {
+    const slow = consoleReducer(submit(initialConsoleState, "l1", "hi"), { type: "turn.slow", slow: true });
+    expect(slow.slow).toBe(true);
+
+    expect(consoleReducer(slow, { type: "turn.slow", slow: false }).slow).toBe(false);
+    expect(applyEvent(applyEvent(slow, started({ userText: "hi" })), finished()).slow).toBe(false);
+    expect(consoleReducer(slow, { type: "connection.lost", at: 1, turnId: null, localId: "l1" }).slow).toBe(false);
+    expect(consoleReducer(slow, { type: "request.aborted", turnId: null, localId: "l1" }).slow).toBe(false);
   });
 });

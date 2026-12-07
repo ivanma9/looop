@@ -1,10 +1,10 @@
 import Anthropic from "@anthropic-ai/sdk";
 import { zodOutputFormat } from "@anthropic-ai/sdk/helpers/zod";
-import type { PolicyHit } from "@looop/shared";
+import type { PolicyHit, Usage } from "@looop/shared";
 import { z } from "zod";
 import { config } from "../config";
 import { mapError } from "../llm/claude-client";
-import type { GroundingChecker, GroundingVerdict } from "../llm/types";
+import { ModelError, type GroundingChecker, type GroundingVerdict } from "../llm/types";
 import { splitSentences } from "./text";
 
 type Evidence = { chunks: PolicyHit[]; toolOutputs: unknown[] };
@@ -39,30 +39,36 @@ export class ClaudeGroundingChecker implements GroundingChecker {
   constructor(private readonly sdk: Anthropic = new Anthropic({ apiKey: config.ANTHROPIC_API_KEY })) {}
 
   async check(answer: string, evidence: Evidence, signal: AbortSignal): Promise<GroundingVerdict> {
-    // Nothing could be verified: every sentence counts as unsupported.
-    const failClosed = (): GroundingVerdict => ({ grounded: false, ratio: 0, unsupported: splitSentences(answer) });
-
     let message;
     try {
       message = await this.sdk.messages.parse(
         {
           model: config.CLAUDE_MODEL,
-          max_tokens: 1024,
+          // Thinking is always on for this model and counts against max_tokens: leave room for the verdict after it.
+          max_tokens: 4096,
           system: SYSTEM,
           messages: [{ role: "user", content: buildGroundingPrompt(answer, evidence) }],
-          // A yes/no check does not need deep thinking (it is always on for this model).
+          // A yes/no check does not need deep thinking.
           output_config: { effort: "low", format: zodOutputFormat(Verdict) },
         },
         { signal },
       );
     } catch (err) {
       // The SDK throws a plain AnthropicError when the structured output does not parse.
-      if (err instanceof Anthropic.AnthropicError && !(err instanceof Anthropic.APIError)) return failClosed();
+      if (err instanceof Anthropic.AnthropicError && !(err instanceof Anthropic.APIError)) throw cannotTell();
       throw mapError(err, signal);
     }
 
+    // No usable verdict is "couldn't tell", not "unsupported": the orchestrator withholds the draft without escalating.
     const verdict = message.stop_reason === "refusal" ? null : message.parsed_output;
-    if (!verdict) return failClosed();
+    const u = message.usage;
+    const usage = {
+      inputTokens: u.input_tokens + (u.cache_creation_input_tokens ?? 0),
+      outputTokens: u.output_tokens,
+      cacheReadTokens: u.cache_read_input_tokens ?? 0,
+      estimated: false,
+    };
+    if (!verdict) throw cannotTell(usage);
 
     const unsupported = verdict.unsupported_sentences;
     const grounded = verdict.supported && unsupported.length === 0;
@@ -71,6 +77,9 @@ export class ClaudeGroundingChecker implements GroundingChecker {
       grounded,
       ratio: grounded ? 1 : Math.max(0, (sentences - Math.max(unsupported.length, 1)) / sentences),
       unsupported,
+      usage,
     };
   }
 }
+
+const cannotTell = (usage?: Usage) => new ModelError("unavailable", "The grounding check returned no usable verdict", undefined, usage);

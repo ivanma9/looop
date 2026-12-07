@@ -33,10 +33,9 @@ async function attempt(name: ToolName, input: unknown, ctx: ToolContext, timeout
 
 /** Database and network errors carry internals (constraint names, hosts): expose their code only. */
 function describeError(err: unknown): string {
-  if (!(err instanceof Error)) return String(err);
-  if (err.name === "TimeoutError") return "timeout";
-  const code = (err as { code?: unknown }).code;
-  return typeof code === "string" ? `upstream error (${code})` : err.message;
+  if (err instanceof Error && err.name === "TimeoutError") return "timeout";
+  const code = (err as { code?: unknown } | null)?.code;
+  return typeof code === "string" ? `upstream error (${code})` : "upstream error";
 }
 
 export async function runTool(name: ToolName, rawInput: unknown, ctx: ToolContext): Promise<ToolRunResult> {
@@ -52,7 +51,11 @@ export async function runTool(name: ToolName, rawInput: unknown, ctx: ToolContex
 
   const schemas = TOOL_SCHEMAS[name];
   const input = schemas.input.safeParse(rawInput);
-  if (!input.success) return finish({ ok: false, error: "invalid_input", attempts: 1 });
+  if (!input.success) {
+    // The model sees which field was wrong so it can correct itself; the UI event keeps just the code.
+    const detail = input.error.issues.map((i) => `${i.path.join(".") || "(input)"}: ${i.message}`).join("; ");
+    return finish({ ok: false, error: "invalid_input", detail, attempts: 1 });
+  }
 
   const timeoutMs = ctx.timeoutMs ?? DEFAULT_TOOL_TIMEOUT_MS;
   let error = "unknown";

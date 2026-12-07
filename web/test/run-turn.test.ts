@@ -1,23 +1,26 @@
 import type { AgentEvent } from "@looop/shared";
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { runTurn } from "../lib/run-turn";
 import { TurnHttpError } from "../lib/sse";
 import type { ConsoleAction } from "../lib/turn-reducer";
 import { delta, errorEvent, escalated, final, finished, retracted, started } from "./factories";
 
-function setup(stream: (url: string, body: { text: string; mode: string }) => AsyncGenerator<AgentEvent>) {
+type StreamOptions = { signal?: AbortSignal; onActivity?: () => void };
+
+function setup(stream: (url: string, body: { text: string; mode: string }, options: StreamOptions) => AsyncGenerator<AgentEvent>, sessionId = "s1") {
   const actions: ConsoleAction[] = [];
   const urls: string[] = [];
-  const run = (text = "I want a refund") =>
+  const run = (text = "I want a refund", signal?: AbortSignal) =>
     runTurn({
-      sessionId: "s1",
+      sessionId,
+      signal,
       text,
       mode: "voice",
       dispatch: (a) => actions.push(a),
       now: () => 50_000,
-      stream: ((url: string, body: { text: string; mode: string }) => {
+      stream: ((url: string, body: { text: string; mode: string }, options: StreamOptions) => {
         urls.push(url);
-        return stream(url, body);
+        return stream(url, body, options);
       }) as never,
     });
   return { actions, urls, run };
@@ -86,7 +89,7 @@ describe("runTurn", () => {
 
     const result = await run();
 
-    expect(actions.at(-1)).toEqual({ type: "connection.lost", at: 50_000 });
+    expect(actions.at(-1)).toEqual({ type: "connection.lost", at: 50_000, turnId: "turn-1", localId: expect.any(String) });
     expect(result.finished).toBe(false);
   });
 
@@ -95,7 +98,7 @@ describe("runTurn", () => {
 
     await run();
 
-    expect(actions.at(-1)).toEqual({ type: "connection.lost", at: 50_000 });
+    expect(actions.at(-1)).toEqual({ type: "connection.lost", at: 50_000, turnId: "turn-1", localId: expect.any(String) });
   });
 
   it("maps a 429 to a retryable rate-limit notice using the server's wait time", async () => {
@@ -107,6 +110,7 @@ describe("runTurn", () => {
 
     expect(actions.at(-1)).toEqual({
       type: "request.failed",
+      localId: expect.any(String),
       notice: { code: "rate_limited", message: "Slow down", retryable: true, retryAfterMs: 4_000, at: 50_000 },
     });
   });
@@ -140,11 +144,129 @@ describe("runTurn", () => {
     expect(rejected.actions.at(-1)).toMatchObject({ notice: { code: "internal", retryable: false } });
   });
 
-  it("stays silent when the request is aborted (unmount, new session)", async () => {
-    const { actions, run } = setup(() => failWith(new DOMException("aborted", "AbortError")));
+  it("settles quietly when the request is aborted (unmount, new session): no notice, no answer", async () => {
+    const { actions, run } = setup(() => failWith(new DOMException("aborted", "AbortError"), started(), final()));
+
+    const result = await run();
+
+    expect(actions.map((a) => a.type)).toEqual(["user.submitted", "agent.event", "agent.event", "request.aborted"]);
+    expect(actions.at(-1)).toEqual({ type: "request.aborted", turnId: "turn-1", localId: expect.any(String) });
+    expect(result).toEqual({ answer: null, finished: false });
+  });
+
+  it("does not report an abort that lands after the turn already finished", async () => {
+    const { actions, run } = setup(() => failWith(new DOMException("aborted", "AbortError"), started(), final(), finished()));
 
     await run();
 
-    expect(actions.map((a) => a.type)).toEqual(["user.submitted"]);
+    expect(actions.map((a) => a.type)).not.toContain("request.aborted");
+  });
+
+  it("fails the request with its own localId when the stream ends without ever starting the turn", async () => {
+    const { actions, run } = setup(() => emit(errorEvent({ code: "internal", message: "boom", retryable: true }), finished({ outcome: "failed" })));
+
+    const result = await run();
+
+    const submitted = actions[0] as Extract<ConsoleAction, { type: "user.submitted" }>;
+    expect(actions.at(-1)).toEqual({
+      type: "request.failed",
+      localId: submitted.localId,
+      notice: { code: "internal", message: "boom", retryable: true, retryAfterMs: undefined, at: 50_000 },
+    });
+    expect(result.answer).toBeNull();
+  });
+
+  it("puts the session id in the URL safely encoded", async () => {
+    const { urls, run } = setup(() => emit(started(), finished()), "s/1 ?x");
+
+    await run();
+
+    expect(urls[0]).toMatch(/\/api\/sessions\/s%2F1%20%3Fx\/turns$/);
+  });
+});
+
+describe("runTurn watchdog", () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  /** Starts a turn whose server then goes quiet; `touch()` plays a ping arriving. */
+  function hung() {
+    let touch: () => void = () => undefined;
+    const harness = setup(async function* (_url, _body, options) {
+      touch = () => options.onActivity?.();
+      yield started();
+      await new Promise<never>((_, reject) =>
+        options.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true }),
+      );
+    });
+    return { ...harness, touch: () => touch() };
+  }
+
+  const kinds = (actions: ConsoleAction[]) => actions.map((a) => (a.type === "agent.event" ? a.event.type : a.type));
+
+  it("shows the slow hint after 10 s of silence", async () => {
+    const h = hung();
+    void h.run();
+
+    await vi.advanceTimersByTimeAsync(9_900);
+    expect(kinds(h.actions)).not.toContain("turn.slow");
+
+    await vi.advanceTimersByTimeAsync(200);
+    expect(h.actions.at(-1)).toEqual({ type: "turn.slow", slow: true });
+  });
+
+  it("a ping neither delays the hint nor clears it: only real data does", async () => {
+    const h = hung();
+    void h.run();
+
+    await vi.advanceTimersByTimeAsync(9_000);
+    h.touch();
+    await vi.advanceTimersByTimeAsync(1_500);
+    expect(h.actions.at(-1)).toEqual({ type: "turn.slow", slow: true });
+
+    h.touch();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(kinds(h.actions).filter((k) => k === "turn.slow")).toHaveLength(1); // never cleared
+  });
+
+  it("gives up after 60 s of silence: aborts the request and reports a lost connection with retry", async () => {
+    const h = hung();
+    const done = h.run();
+
+    await vi.advanceTimersByTimeAsync(59_000);
+    h.touch(); // a ping at 59 s buys another full minute
+    await vi.advanceTimersByTimeAsync(59_000);
+    expect(kinds(h.actions)).not.toContain("connection.lost");
+
+    await vi.advanceTimersByTimeAsync(2_000);
+    const result = await done;
+
+    expect(h.actions.at(-1)).toEqual({ type: "connection.lost", at: 50_000, turnId: "turn-1", localId: expect.any(String) });
+    expect(kinds(h.actions)).not.toContain("request.aborted");
+    expect(result).toEqual({ answer: null, finished: false });
+  });
+
+  it("stops the timers once the turn is over", async () => {
+    const { actions, run } = setup(() => emit(started(), final(), finished()));
+
+    await run();
+    const settled = actions.length;
+    await vi.advanceTimersByTimeAsync(120_000);
+
+    expect(actions).toHaveLength(settled);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("stops the timers when the caller aborts", async () => {
+    const h = hung();
+    const controller = new AbortController();
+    const done = h.run("hi", controller.signal);
+    await vi.advanceTimersByTimeAsync(100);
+
+    controller.abort();
+    await done;
+
+    expect(h.actions.at(-1)).toEqual({ type: "request.aborted", turnId: "turn-1", localId: expect.any(String) });
+    expect(vi.getTimerCount()).toBe(0);
   });
 });

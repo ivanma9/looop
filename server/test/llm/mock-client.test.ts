@@ -260,6 +260,53 @@ describe("planner: missing details, failed identity, escalation, failures", () =
   });
 });
 
+describe("planner: escalate intent", () => {
+  const TICKET = { ticketId: "T-3F9A1C", status: "open" };
+  const ticketStep = step("create_escalation_ticket", { reason: "x", summary: "y", priority: "normal" }, TICKET);
+  const offered: Msg = { role: "assistant", content: [{ type: "text", text: "That order is past the allowed period for your plan. Would you like me to pass this to a human agent?" }] };
+
+  it.each(["I want to talk to a human", "Can I speak with a person?", "please escalate this", "Let me talk to an agent"])(
+    "%s → create_escalation_ticket with a short reason, a fixed summary and normal priority",
+    async (text) => {
+      const { toolUse } = await run(client, conversation(text), ava);
+      expect(toolUse).toMatchObject({ name: "create_escalation_ticket" });
+      const input = TOOL_SCHEMAS.create_escalation_ticket.input.parse(toolUse!.input);
+      expect(input.priority).toBe("normal");
+      expect(JSON.stringify(input)).not.toContain(text); // the user's words stay out of the stored ticket
+    },
+  );
+
+  it.each(["yes", "Yes please", "please do", "yep"])("%s right after the offer → create_escalation_ticket", async (text) => {
+    const { toolUse } = await run(client, [{ role: "user", content: "refund ORD-5003" }, offered, { role: "user", content: text }]);
+    expect(toolUse).toMatchObject({ name: "create_escalation_ticket" });
+  });
+
+  it("an affirmative with no offer before it is not an escalation", async () => {
+    const { toolUse } = await run(client, conversation("yes please"));
+    expect(toolUse).toBeUndefined();
+  });
+
+  it("after the ticket result → a short confirmation with the ticket id, grounded by the tool output", async () => {
+    const { toolUse, text } = await run(client, conversation("talk to a human", ticketStep));
+    expect(toolUse).toBeUndefined();
+    expect(text).toContain("T-3F9A1C");
+    const checked = await new LexicalGroundingChecker().check(text, { chunks: [], toolOutputs: [TICKET] }, new AbortController().signal);
+    expect(checked).toMatchObject({ grounded: true, ratio: 1 });
+  });
+
+  it("an already-escalated session gets the hand-off message, not a second ticket", async () => {
+    const { toolUse, text } = await run(client, conversation("talk to a human"), { escalated: true });
+    expect(toolUse).toBeUndefined();
+    expect(text).toMatch(/already been passed/i);
+  });
+
+  it("a failed ticket call ends the turn with the apology", async () => {
+    const { toolUse, text } = await run(client, conversation("talk to a human", step("create_escalation_ticket", {}, "x", { isError: true })));
+    expect(toolUse).toBeUndefined();
+    expect(text).toMatch(/problem/i);
+  });
+});
+
 describe("planner: questions", () => {
   it("a policy question with no customer → search_policies with that exact text", async () => {
     const { toolUse, message } = await run(client, conversation(SLA_QUESTION));

@@ -20,6 +20,13 @@ afterEach(() => vi.restoreAllMocks());
 afterAll(closeDb);
 
 describe("runTool", () => {
+  it("invalid_input carries the zod issue paths and messages in `detail`, leaving the other fields intact", async () => {
+    const result = await runTool("verify_customer", { email: "not-an-email" }, makeCtx());
+    expect(result).toMatchObject({ ok: false, error: "invalid_input", attempts: 1 });
+    expect(result.detail).toMatch(/email/);
+    expect(result.detail).toMatch(/orderId/);
+  });
+
   it("times each attempt out after 8 seconds by default, or after ctx.timeoutMs when set", async () => {
     const timeout = vi.spyOn(AbortSignal, "timeout");
 
@@ -89,7 +96,7 @@ describe("runTool", () => {
 
       const result = await runTool("search_policies", QUERY, makeCtx());
 
-      expect(result).toMatchObject({ ok: false, error: "connection reset", attempts: 2 });
+      expect(result).toMatchObject({ ok: false, error: "upstream error", attempts: 2 });
       expect(run).toHaveBeenCalledTimes(2);
     });
 
@@ -110,6 +117,13 @@ describe("runTool", () => {
         ok: false,
         error: "upstream error (ECONNREFUSED)",
       });
+    });
+
+    it("never exposes the raw message of an unknown error", async () => {
+      vi.spyOn(TOOLS.search_policies, "run").mockRejectedValue(new Error("password=hunter2 at db.internal:5432"));
+      const result = await runTool("search_policies", QUERY, makeCtx());
+      expect(result.error).toBe("upstream error");
+      expect(JSON.stringify(result)).not.toContain("hunter2");
     });
 
     it("retries a tool that hangs past the timeout, then reports 'timeout'", async () => {

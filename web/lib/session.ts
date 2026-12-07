@@ -1,4 +1,5 @@
 import type { SessionView } from "@looop/shared";
+import { z } from "zod";
 import { ApiRequestError, createSession, getSession } from "./api";
 
 const STORAGE_KEY = "looop.sessionId";
@@ -38,8 +39,11 @@ export async function openSession(): Promise<OpenedSession> {
     try {
       return { sessionId: remembered, view: await getSession(remembered) };
     } catch (error) {
-      // 404 means the server restarted and lost the session; anything else (offline, 5xx) must surface.
-      if (!(error instanceof ApiRequestError && error.status === 404)) throw error;
+      // 404 means the server restarted and lost the session; a view that breaks the contract (an older server's
+      // shape) can never load. Both are fixed by starting over. Anything else (offline, 5xx) must surface.
+      const gone = error instanceof ApiRequestError && error.status === 404;
+      if (!gone && !(error instanceof z.ZodError)) throw error;
+      rememberSessionId(null);
     }
   }
   return startNewSession();

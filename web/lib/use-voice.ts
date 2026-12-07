@@ -5,7 +5,7 @@ import { fetchRealtimeToken } from "./api";
 import type { ConsoleAction } from "./turn-reducer";
 import { createRealtimeTransport } from "./voice/realtime";
 import { createSimulatedTransport } from "./voice/simulated";
-import { VoiceTransportError, type SpokenAnswer, type VoiceBridge, type VoiceState, type VoiceTransport } from "./voice/types";
+import { VoiceTransportError, type SpokenAnswer, type VoiceBridge, type VoiceState, type VoiceTransport, type VoiceTurnMeta } from "./voice/types";
 
 export interface VoiceController {
   /** `off` outside voice mode, `failed` when the transport could not come up. */
@@ -24,7 +24,7 @@ interface Options {
   active: boolean;
   /** The server says it can mint Realtime tokens; otherwise the token request would only answer 501. */
   realtime: boolean;
-  runTurn: (text: string) => Promise<SpokenAnswer | null>;
+  runTurn: (text: string, meta?: VoiceTurnMeta) => Promise<SpokenAnswer | null>;
   reportInterrupt: (messageId: string, spokenText: string) => void;
   dispatch: Dispatch<ConsoleAction>;
   /** The realtime connection could not be kept alive; the app should fall back to text. */
@@ -46,7 +46,7 @@ export function useVoice({ active, realtime, runTurn, reportInterrupt, dispatch,
   useEffect(() => {
     if (!active) return;
     const bridge: VoiceBridge = {
-      runTurn: (text) => onRunTurn(text),
+      runTurn: (text, meta) => onRunTurn(text, meta),
       reportInterrupt: (messageId, spokenText) => onReportInterrupt(messageId, spokenText),
     };
     let disposed = false;
@@ -59,6 +59,8 @@ export function useVoice({ active, realtime, runTurn, reportInterrupt, dispatch,
       current?.stop();
       current = null;
       setTransport(null);
+      // Nothing speaks any more, so no answer may stay hidden and later answers are plain text.
+      dispatch({ type: "voice.settled" });
     };
 
     const attach = async (attempt: number) => {
@@ -78,15 +80,18 @@ export function useVoice({ active, realtime, runTurn, reportInterrupt, dispatch,
       }
 
       current = next;
+      dispatch({ type: "voice.live" });
       unsubscribe = [
         next.on("state", setState),
         next.on("level", (level) => {
           levelRef.current = level;
         }),
+        next.on("latency", (mark) => dispatch({ type: "voice.latency", ...mark })),
         next.on("userTranscript", ({ text, final }) => dispatch({ type: "voice.user", text: final ? null : text })),
-        next.on("agentTranscript", ({ messageId, text, final }) =>
-          dispatch({ type: "voice.agent", speaking: final ? null : { messageId, text } }),
-        ),
+        next.on("agentTranscript", ({ messageId, text, final }) => {
+          dispatch({ type: "voice.agent", speaking: final ? null : { messageId, text } });
+          if (final && messageId) dispatch({ type: "voice.spoken", messageId });
+        }),
         next.on("error", (problem) => {
           release();
           // One reconnect, then fall back to text.
@@ -108,8 +113,6 @@ export function useVoice({ active, realtime, runTurn, reportInterrupt, dispatch,
       levelRef.current = 0;
       setState("idle");
       setError(null);
-      // Anything voice was holding back (an answer not yet spoken) must become visible again.
-      dispatch({ type: "voice.settled" });
     };
   }, [active, realtime, dispatch]);
 

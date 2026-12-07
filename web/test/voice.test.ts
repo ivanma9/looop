@@ -96,7 +96,7 @@ describe("simulated voice transport", () => {
     await advance(1_400); // speech ends ≈1.8 s, then 500 ms of silence before the turn is submitted
     expect(h.lastUser()).toEqual({ text: UTTERANCE, final: true });
     expect(h.states.at(-1)).toBe("thinking");
-    expect(h.bridge.runTurn).toHaveBeenCalledExactlyOnceWith(UTTERANCE);
+    expect(h.bridge.runTurn).toHaveBeenCalledExactlyOnceWith(UTTERANCE, expect.anything());
     expect(h.agent).toEqual([]);
 
     await advance(300); // filler starts 350 ms after end-of-speech detection
@@ -180,7 +180,7 @@ describe("simulated voice transport", () => {
     expect(h.lastUser()).toEqual({ text: "Actually,", final: false });
 
     await advance(10_000);
-    expect(h.bridge.runTurn).toHaveBeenLastCalledWith("Actually, what's my SLA?");
+    expect(h.bridge.runTurn).toHaveBeenLastCalledWith("Actually, what's my SLA?", expect.anything());
   });
 
   it("never speaks an answer the user interrupted while it was still being prepared", async () => {
@@ -240,5 +240,74 @@ describe("simulated voice transport", () => {
     expect(h.user).toHaveLength(seen);
     expect(h.states.at(-1)).toBe("idle");
     expect(h.bridge.runTurn).not.toHaveBeenCalled();
+  });
+
+  it("leaving voice mode is a mode switch: stopping never reports an interruption, even for an answer still being prepared", async () => {
+    const h = harness();
+    await h.transport.start();
+    h.transport.say(UTTERANCE);
+    await advance(2_400);
+
+    h.transport.stop();
+    h.answerWith(ANSWER);
+    await advance(10_000);
+
+    expect(h.bridge.reportInterrupt).not.toHaveBeenCalled();
+    expect(h.agent).toEqual([]);
+  });
+
+  it("does not report an interruption when stopped in the middle of speaking the answer", async () => {
+    const h = harness();
+    await h.transport.start();
+    h.transport.say(UTTERANCE);
+    await advance(2_400);
+    h.answerWith(ANSWER);
+    await h.untilSpeaking("a1");
+
+    h.transport.stop();
+    await advance(10_000);
+
+    expect(h.bridge.reportInterrupt).not.toHaveBeenCalled();
+  });
+
+  it("skips the filler when the answer is already back", async () => {
+    const h = harness();
+    await h.transport.start();
+    h.transport.say(UTTERANCE);
+    await advance(2_300); // the backend turn has just started
+    h.answerWith(ANSWER);
+
+    await advance(10_000);
+
+    expect(h.agent.some((t) => t.messageId === null)).toBe(false);
+    expect(h.lastAgent()).toEqual({ messageId: "a1", text: ANSWER.text, final: true });
+  });
+
+  describe("latency from the end of speech", () => {
+    it("hands the end-of-speech time to the backend turn and reports filler and answer audio against it", async () => {
+      const h = harness();
+      const latency: { speechEndedAt: number; kind: string; at: number }[] = [];
+      h.transport.on("latency", (l) => latency.push(l));
+      await h.transport.start();
+      const spokenAt = Date.now();
+      h.transport.say(UTTERANCE);
+      await advance(2_400);
+
+      const [, meta] = vi.mocked(h.bridge.runTurn).mock.calls[0];
+      expect(meta!.speechEndedAt).toBeGreaterThanOrEqual(spokenAt + 1_786);
+      expect(meta!.speechEndedAt).toBeLessThan(spokenAt + 1_900);
+
+      await advance(300); // the filler starts 500 ms + 350 ms after the customer stopped
+      h.answerWith(ANSWER);
+      await h.untilSpeaking("a1");
+      await advance(10);
+
+      expect(latency.map((l) => [l.kind, l.speechEndedAt])).toEqual([
+        ["filler", meta!.speechEndedAt],
+        ["answer", meta!.speechEndedAt],
+      ]);
+      expect(latency[0].at - meta!.speechEndedAt).toBe(850);
+      expect(latency[1].at).toBeGreaterThan(latency[0].at);
+    });
   });
 });

@@ -1,6 +1,6 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import type { Mode } from "@looop/shared";
 import { countActiveFaults } from "@/lib/chaos";
 import { useConsole } from "@/lib/use-console";
@@ -36,12 +36,12 @@ export function Console() {
   const voice = useVoice({
     active: ready && mode === "voice",
     realtime: ready && boot.models.voice === "realtime",
-    runTurn: (text) => c.send(text, "voice"),
+    runTurn: (text, meta) => c.send(text, "voice", meta),
     reportInterrupt: c.reportInterrupt,
     dispatch: c.dispatch,
     onGiveUp: (reason) => {
       setMode("text");
-      c.dispatch({ type: "request.failed", notice: { code: "voice_unavailable", message: reason, retryable: false, at: Date.now() } });
+      c.dispatch({ type: "notice.shown", notice: { code: "voice_unavailable", message: reason, retryable: false, at: Date.now() } });
     },
   });
 
@@ -61,6 +61,10 @@ export function Console() {
     setDraft(`${introduction} `);
     requestAnimationFrame(() => (mode === "voice" ? voiceInputRef : composerRef).current?.focus());
   };
+
+  const closeDrawer = useCallback(() => setDrawerChoice(false), []);
+  // A failed spoken turn is retried through the live voice agent; anything else goes out as text.
+  const retry = () => c.retry(voice.status === "ready" ? voice.say : null);
 
   const drawerVisibility = drawerChoice === null ? "hidden lg:flex" : drawerChoice ? "flex" : "hidden";
 
@@ -161,7 +165,8 @@ export function Console() {
 
             <Chat
               state={state}
-              onRetry={c.retry}
+              onRetry={retry}
+              onStop={c.stop}
               onDismissNotice={() => c.dispatch({ type: "notice.dismissed" })}
               onNewSession={c.newSession}
               empty={
@@ -185,7 +190,7 @@ export function Console() {
             <div className="shrink-0 border-t border-line bg-paper">
               <div className="mx-auto w-full max-w-[46rem] px-4 pb-[max(1rem,env(safe-area-inset-bottom))] pt-3 sm:px-6">
                 {mode === "text" ? (
-                  <Composer value={draft} onChange={setDraft} onSend={sendText} busy={state.busy} inputRef={composerRef} />
+                  <Composer value={draft} onChange={setDraft} onSend={sendText} onStop={c.stop} busy={state.busy} inputRef={composerRef} />
                 ) : (
                   <VoicePanel
                     voice={voice}
@@ -204,10 +209,10 @@ export function Console() {
           <aside
             id="observability"
             aria-label="Observability"
-            onKeyDown={(event) => event.key === "Escape" && setDrawerChoice(false)}
+            onKeyDown={(event) => event.key === "Escape" && closeDrawer()}
             className={`${drawerVisibility} fixed inset-x-0 bottom-0 z-30 h-[min(34rem,72dvh)] flex-col rounded-t-[18px] border-t border-line bg-surface shadow-pop lg:static lg:z-auto lg:h-auto lg:w-[24rem] lg:shrink-0 lg:rounded-none lg:border-l lg:border-t-0 lg:shadow-none xl:w-[27rem]`}
           >
-            <ObservabilityDrawer state={state} models={boot.models} onClose={() => setDrawerChoice(false)} />
+            <ObservabilityDrawer turns={state.turns} totals={state.totals} voiceLatency={state.voiceLatency} models={boot.models} onClose={closeDrawer} />
           </aside>
         </div>
       )}

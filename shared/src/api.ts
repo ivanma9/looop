@@ -30,10 +30,10 @@ export const CreateTurnBody = z.object({
 });
 export type CreateTurnBody = z.infer<typeof CreateTurnBody>;
 
-/** Voice barge-in: what the user actually heard before cutting the agent off. */
+/** Voice barge-in: how many words of the answer the user heard before cutting the agent off. The server cuts its own stored text. */
 export const InterruptBody = z.object({
   messageId: z.string().min(1),
-  spokenText: z.string().max(4000),
+  wordsHeard: z.number().int().min(0).max(2000),
 });
 export type InterruptBody = z.infer<typeof InterruptBody>;
 

@@ -22,7 +22,9 @@ export interface ToolContext {
 export interface ToolRunResult<O = unknown> {
   ok: boolean;
   output?: O;
-  error?: string; // "invalid_input" | "timeout" | error message
+  error?: string; // "invalid_input" | "timeout" | "upstream error"
+  /** For invalid_input: the zod issues, for the model only. */
+  detail?: string;
   durationMs: number;
   attempts: number;
 }

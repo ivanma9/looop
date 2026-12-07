@@ -1,24 +1,28 @@
 "use client";
 
-import { useState } from "react";
+import { memo, useState } from "react";
 import type { SessionView, SpanKind, Usage } from "@looop/shared";
 import { formatMs, formatPercent, formatTokens, formatUsd } from "@/lib/format";
-import type { ConsoleState, TraceSpan, Turn, TurnMetrics } from "@/lib/turn-reducer";
+import { firstAudioMs, type SessionTotals, type TraceSpan, type Turn, type TurnMetrics, type VoiceLatency } from "@/lib/turn-reducer";
 import { Icon } from "./icons";
 import { Tag } from "./Tag";
 
 /** What the agent did, how long it took and what it cost: updates live from the same events as the chat. */
-export function ObservabilityDrawer({
-  state,
+export const ObservabilityDrawer = memo(function ObservabilityDrawer({
+  turns,
+  totals,
+  voiceLatency,
   models,
   onClose,
 }: {
-  state: ConsoleState;
+  turns: Turn[];
+  totals: SessionTotals;
+  voiceLatency: Record<number, VoiceLatency>;
   models: SessionView["models"] | null;
   onClose: () => void;
 }) {
-  const { turns, totals } = state;
   const newestFirst = [...turns].reverse();
+  const voiceSimulated = models?.voice === "simulated";
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -59,15 +63,36 @@ export function ObservabilityDrawer({
           {newestFirst.length === 0 ? (
             <p className="px-4 py-6 text-[14px] text-ink-2">Send a message to see its trace: model calls, tool calls, retrieval scores and the guardrail verdict.</p>
           ) : (
-            newestFirst.map((turn, index) => <TurnTrace key={turn.id} turn={turn} number={turns.length - index} latest={index === 0} />)
+            newestFirst.map((turn, index) => (
+              <TurnTrace
+                key={turn.id}
+                turn={turn}
+                number={turns.length - index}
+                latest={index === 0}
+                voiceSimulated={voiceSimulated}
+                latency={turn.speechEndedAt === null ? undefined : voiceLatency[turn.speechEndedAt]}
+              />
+            ))
           )}
         </section>
       </div>
     </div>
   );
-}
+});
 
-function TurnTrace({ turn, number, latest }: { turn: Turn; number: number; latest: boolean }) {
+const TurnTrace = memo(function TurnTrace({
+  turn,
+  number,
+  latest,
+  voiceSimulated,
+  latency,
+}: {
+  turn: Turn;
+  number: number;
+  latest: boolean;
+  voiceSimulated: boolean;
+  latency: VoiceLatency | undefined;
+}) {
   // The newest turn starts open; once the reader toggles a turn their choice sticks.
   const [chosen, setChosen] = useState<boolean | null>(null);
   const open = chosen ?? latest;
@@ -92,7 +117,7 @@ function TurnTrace({ turn, number, latest }: { turn: Turn; number: number; lates
 
       <div className="mt-3 space-y-4 pl-6">
         {metrics ? (
-          <TurnMetricsGrid turn={turn} metrics={metrics} />
+          <TurnMetricsGrid turn={turn} metrics={metrics} voiceSimulated={voiceSimulated} latency={latency} />
         ) : (
           <p className="text-[14px] text-ink-2">
             {turn.status === "running" ? (turn.statusLabel ?? "Working on it…") : "This turn never reported its totals; the connection dropped first."}
@@ -112,10 +137,21 @@ function TurnTrace({ turn, number, latest }: { turn: Turn; number: number; lates
       </div>
     </details>
   );
-}
+});
 
-function TurnMetricsGrid({ turn, metrics }: { turn: Turn; metrics: TurnMetrics }) {
+function TurnMetricsGrid({
+  turn,
+  metrics,
+  voiceSimulated,
+  latency,
+}: {
+  turn: Turn;
+  metrics: TurnMetrics;
+  voiceSimulated: boolean;
+  latency: VoiceLatency | undefined;
+}) {
   const { usage } = metrics;
+  const firstAudio = firstAudioMs(latency);
   return (
     <>
       <dl className="grid grid-cols-2 gap-x-4 gap-y-3">
@@ -125,12 +161,18 @@ function TurnMetricsGrid({ turn, metrics }: { turn: Turn; metrics: TurnMetrics }
         <Metric label="Tokens out" value={formatTokens(usage.outputTokens)} estimated={usage.estimated} />
         <Metric label="Cost" value={formatUsd(metrics.costUsd)} estimated={usage.estimated} />
         <Metric label="Confidence" value={metrics.confidence === null ? "n/a" : formatPercent(metrics.confidence)} />
+        {turn.mode === "voice" && (
+          <>
+            <Metric label="Speech end → first audio" value={firstAudio === null ? "n/a" : formatMs(firstAudio)} />
+            {latency?.answerMs != null && <Metric label="Speech end → answer audio" value={formatMs(latency.answerMs)} />}
+          </>
+        )}
       </dl>
       <div className="flex flex-wrap items-center gap-2">
         <Tag tone={metrics.outcome === "answered" ? "verified" : metrics.outcome === "escalated" ? "warn" : "danger"}>
           {metrics.outcome === "answered" ? "Answered" : metrics.outcome === "escalated" ? "Escalated" : "Failed"}
         </Tag>
-        {turn.mode === "voice" && <Tag>Voice turn, audio cost simulated</Tag>}
+        {turn.mode === "voice" && <Tag>{voiceSimulated ? "Voice turn, audio cost simulated" : "Voice turn"}</Tag>}
       </div>
     </>
   );

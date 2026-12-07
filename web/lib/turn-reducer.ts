@@ -38,6 +38,8 @@ export interface ChatMessage {
   withheld: boolean;
   /** Arrived during this page's lifetime, as opposed to restored from the server. */
   fresh: boolean;
+  /** Voice only: when the customer stopped talking, the origin of the "speech end → first audio" metric. */
+  speechEndedAt: number | null;
 }
 
 export type StepStatus = "running" | "done" | "failed";
@@ -94,6 +96,27 @@ export interface Turn {
   retrieval: RetrievalSummary | null;
   spans: TraceSpan[];
   metrics: TurnMetrics | null;
+  /** Voice only: links the turn to `ConsoleState.voiceLatency`. */
+  speechEndedAt: number | null;
+}
+
+/** Milliseconds from the end of the customer's speech to the first sound of each kind of agent audio. */
+export interface VoiceLatency {
+  fillerMs: number | null;
+  answerMs: number | null;
+}
+
+const CHECK_UNAVAILABLE = "check_unavailable";
+
+/** Headline for a withdrawn answer: a draft that could not be checked is not one that failed the check. */
+export function retractionLabel(reason: string | undefined): string {
+  return reason === CHECK_UNAVAILABLE ? "Not shown: couldn't double-check this answer" : "Retracted: not supported by policy";
+}
+
+/** What the customer waited before hearing anything: the filler if there was one, else the answer. */
+export function firstAudioMs(latency: VoiceLatency | undefined): number | null {
+  const heard = [latency?.fillerMs, latency?.answerMs].filter((ms): ms is number => typeof ms === "number");
+  return heard.length === 0 ? null : Math.min(...heard);
 }
 
 export type NoticeCode = ErrorCode | "connection_lost" | "session_missing" | "voice_unavailable";
@@ -131,8 +154,16 @@ export interface SessionTotals {
 export interface ConsoleState {
   messages: ChatMessage[];
   turns: Turn[];
-  /** A message has been sent and its turn has not finished or failed yet. */
+  /** A message has been sent and its turn has not finished or failed yet (`inflight > 0`). */
   busy: boolean;
+  /** Requests started and not yet finished, failed or aborted; a counter so one turn ending cannot free another. */
+  inflight: number;
+  /** The running turn has sent nothing for a while. */
+  slow: boolean;
+  /** A live voice transport owns voice turns: it will speak their answers, so they are held back until then. */
+  voiceLive: boolean;
+  /** Keyed by `Turn.speechEndedAt`. Kept apart from turns because audio can start before turn.started arrives. */
+  voiceLatency: Record<number, VoiceLatency>;
   escalation: Escalation | null;
   customer: SessionCustomer | null;
   notice: Notice | null;
@@ -145,22 +176,37 @@ export interface ConsoleState {
 
 export type ConsoleAction =
   | { type: "agent.event"; event: AgentEvent }
-  | { type: "user.submitted"; localId: string; text: string; mode: Mode; at: number }
-  | { type: "request.failed"; notice: NoticeInput }
-  | { type: "connection.lost"; at: number }
+  | { type: "user.submitted"; localId: string; text: string; mode: Mode; at: number; speechEndedAt?: number }
+  /** A turn request failed (`localId` is its optimistic message); for anything else that is not a turn (fault injection, voice) use notice.shown. */
+  | { type: "request.failed"; localId: string; notice: NoticeInput }
+  /** The stream ended or died without turn.finished; `turnId` is the turn it was carrying, if it got that far. */
+  | { type: "connection.lost"; at: number; turnId: string | null; localId: string }
+  /** The caller gave up on a request (Stop, a newer utterance, unmount). */
+  | { type: "request.aborted"; turnId: string | null; localId: string }
+  | { type: "turn.slow"; slow: boolean }
+  | { type: "notice.shown"; notice: NoticeInput }
   | { type: "notice.dismissed" }
   | { type: "session.hydrated"; view: SessionView }
   | { type: "session.reset" }
   | { type: "voice.user"; text: string | null }
   | { type: "voice.agent"; speaking: { messageId: string | null; text: string } | null }
   | { type: "voice.interrupted"; messageId: string; spokenText: string }
+  /** The agent finished speaking this answer: show it even if no caption ever did. */
+  | { type: "voice.spoken"; messageId: string }
+  /** A voice transport is up and will speak voice answers. */
+  | { type: "voice.live" }
   /** Voice went quiet or was switched off: nothing may stay hidden. */
-  | { type: "voice.settled" };
+  | { type: "voice.settled" }
+  | { type: "voice.latency"; speechEndedAt: number; kind: "filler" | "answer"; at: number };
 
 export const initialConsoleState: ConsoleState = {
   messages: [],
   turns: [],
   busy: false,
+  inflight: 0,
+  slow: false,
+  voiceLive: false,
+  voiceLatency: {},
   escalation: null,
   customer: null,
   notice: null,
@@ -176,30 +222,39 @@ export function consoleReducer(state: ConsoleState, action: ConsoleAction): Cons
     case "agent.event":
       return applyEvent(state, action.event);
 
-    case "user.submitted":
-      return {
-        ...state,
-        busy: true,
-        notice: null,
-        announcement: "Message sent.",
-        messages: [
-          ...state.messages,
-          newMessage({ id: action.localId, role: "user", text: action.text, mode: action.mode, at: action.at, pending: true }),
-        ],
-      };
+    case "user.submitted": {
+      const speechEndedAt = action.speechEndedAt ?? null;
+      // A retry of a message that never reached the server revives its bubble instead of stacking a second one.
+      const last = state.messages.at(-1);
+      const revive = last?.role === "user" && last.status === "failed" && last.turnId === null && last.text === action.text;
+      const messages = revive
+        ? state.messages.map((m) => (m === last ? { ...m, id: action.localId, pending: true, status: "final" as const, mode: action.mode, at: action.at, speechEndedAt } : m))
+        : [
+            ...state.messages,
+            newMessage({ id: action.localId, role: "user", text: action.text, mode: action.mode, at: action.at, pending: true, speechEndedAt }),
+          ];
+      return { ...state, inflight: state.inflight + 1, busy: true, notice: null, announcement: "Message sent.", messages };
+    }
 
     case "request.failed":
-      return failRequest(state, action.notice);
+      return failRequest(state, action.localId, action.notice);
 
-    case "connection.lost": {
-      const closed = state.turns.reduce((acc, t) => (t.status === "running" ? closeTurn(acc, t.id, null) : acc), state);
-      return failRequest(closed, {
+    case "connection.lost":
+      return failRequest(action.turnId ? closeTurn(state, action.turnId, null) : state, action.localId, {
         code: "connection_lost",
         message: "",
         retryable: true,
         at: action.at,
       });
-    }
+
+    case "request.aborted":
+      return endRequest(action.turnId ? closeTurn(state, action.turnId, null) : state, action.localId);
+
+    case "turn.slow":
+      return { ...state, slow: action.slow };
+
+    case "notice.shown":
+      return { ...state, notice: buildNotice(action.notice) };
 
     case "notice.dismissed":
       return { ...state, notice: null };
@@ -219,6 +274,9 @@ export function consoleReducer(state: ConsoleState, action: ConsoleAction): Cons
       return { ...next, voice: { ...next.voice, agent: action.speaking } };
     }
 
+    case "voice.spoken":
+      return updateMessage(state, action.messageId, (m) => ({ ...m, withheld: false }));
+
     case "voice.interrupted":
       return {
         ...updateMessage(state, action.messageId, (m) => ({
@@ -230,12 +288,24 @@ export function consoleReducer(state: ConsoleState, action: ConsoleAction): Cons
         voice: { ...state.voice, agent: null },
       };
 
+    case "voice.live":
+      return { ...state, voiceLive: true };
+
     case "voice.settled":
       return {
         ...state,
+        voiceLive: false,
         messages: state.messages.map((m) => (m.withheld ? { ...m, withheld: false } : m)),
         voice: { user: null, agent: null },
       };
+
+    case "voice.latency": {
+      const key = action.kind === "filler" ? "fillerMs" : "answerMs";
+      const known = state.voiceLatency[action.speechEndedAt] ?? { fillerMs: null, answerMs: null };
+      if (known[key] !== null) return state;
+      const ms = Math.max(0, action.at - action.speechEndedAt);
+      return { ...state, voiceLatency: { ...state.voiceLatency, [action.speechEndedAt]: { ...known, [key]: ms } } };
+    }
   }
 }
 
@@ -252,6 +322,7 @@ export function applyEvent(state: ConsoleState, event: AgentEvent): ConsoleState
       return announce(updateTurn(state, turn.id, (t) => ({ ...t, statusLabel: event.label })), event.label);
 
     case "tool.started": {
+      if (turn.steps.some((s) => s.callId === event.callId)) return state;
       const step: Step = {
         callId: event.callId,
         tool: event.tool,
@@ -311,12 +382,14 @@ export function applyEvent(state: ConsoleState, event: AgentEvent): ConsoleState
     }
 
     case "answer.checking":
+      if (isSettled(state, event.messageId)) return state;
       return announce(
         upsertAssistant(state, turn, event, (m) => ({ ...m, status: "checking" })),
         "Checking the answer against policy.",
       );
 
     case "answer.final":
+      if (isSettled(state, event.messageId)) return state;
       return announce(
         upsertAssistant(state, turn, event, (m) => ({
           ...m,
@@ -330,6 +403,7 @@ export function applyEvent(state: ConsoleState, event: AgentEvent): ConsoleState
       );
 
     case "answer.retracted":
+      if (isSettled(state, event.messageId)) return state;
       return announce(
         upsertAssistant(state, turn, event, (m) => ({
           ...m,
@@ -337,7 +411,7 @@ export function applyEvent(state: ConsoleState, event: AgentEvent): ConsoleState
           status: "retracted",
           retraction: { reason: event.reason, draft: m.text },
         })),
-        `Reply retracted: ${event.reason}. ${truncate(event.replacement, 300)}`,
+        `${event.reason === CHECK_UNAVAILABLE ? "Reply not shown: couldn't double-check this answer" : `Reply retracted: ${event.reason}`}. ${truncate(event.replacement, 300)}`,
       );
 
     case "escalated":
@@ -360,6 +434,7 @@ export function applyEvent(state: ConsoleState, event: AgentEvent): ConsoleState
       };
 
     case "trace.span": {
+      if (turn.spans.some((existing) => existing.spanId === event.spanId)) return state;
       const span: TraceSpan = {
         spanId: event.spanId,
         kind: event.kind,
@@ -385,8 +460,13 @@ export function applyEvent(state: ConsoleState, event: AgentEvent): ConsoleState
       const closed = closeTurn(state, turn.id, metrics);
       const t = state.totals;
       return {
-        ...closed,
-        busy: false,
+        ...settleOne(closed),
+        // Safety net: only an answer a live transport is about to speak may stay hidden once the turn is over.
+        messages: closed.messages.map((m) =>
+          m.turnId === turn.id && m.withheld && !(state.voiceLive && (m.status === "final" || m.status === "retracted"))
+            ? { ...m, withheld: false }
+            : m,
+        ),
         totals: {
           turns: t.turns + 1,
           totalMs: t.totalMs + metrics.totalMs,
@@ -415,6 +495,7 @@ function newMessage(init: Pick<ChatMessage, "id" | "role" | "text" | "mode" | "a
     pending: false,
     withheld: false,
     fresh: true,
+    speechEndedAt: null,
     ...init,
   };
 }
@@ -433,6 +514,7 @@ function startTurn(state: ConsoleState, event: AgentEventOf<"turn.started">): Co
     retrieval: null,
     spans: [],
     metrics: null,
+    speechEndedAt: null,
   };
   const confirmed = newMessage({
     id: event.userMessageId,
@@ -447,19 +529,36 @@ function startTurn(state: ConsoleState, event: AgentEventOf<"turn.started">): Co
   const messages =
     optimistic === -1
       ? [...state.messages, confirmed]
-      : state.messages.map((m, i) => (i === optimistic ? { ...confirmed, key: m.key } : m));
+      : state.messages.map((m, i) => (i === optimistic ? { ...confirmed, key: m.key, speechEndedAt: m.speechEndedAt } : m));
+  turn.speechEndedAt = optimistic === -1 ? null : state.messages[optimistic].speechEndedAt;
 
-  return { ...state, messages, turns: [...state.turns, turn], busy: true, notice: null, announcement: "Working on your request." };
+  return { ...state, messages, turns: [...state.turns, turn], notice: null, announcement: "Working on your request." };
 }
 
-function failRequest(state: ConsoleState, input: NoticeInput): ConsoleState {
+/** One request is over. The counter, not a flag, decides `busy`, so a turn ending cannot free another that still runs. */
+function settleOne(state: ConsoleState): ConsoleState {
+  const inflight = Math.max(0, state.inflight - 1);
+  return { ...state, inflight, busy: inflight > 0, slow: false };
+}
+
+/** A request ended without a verdict from the server: its own message, if still unconfirmed, is marked "Not sent". A newer pending message is not its to touch. */
+function endRequest(state: ConsoleState, localId: string): ConsoleState {
+  const ended = settleOne(state);
+  return { ...ended, messages: ended.messages.map((m) => (m.pending && m.id === localId ? { ...m, pending: false, status: "failed" } : m)) };
+}
+
+function failRequest(state: ConsoleState, localId: string, input: NoticeInput): ConsoleState {
   return {
-    ...state,
-    busy: false,
+    ...endRequest(state, localId),
     // An error the server already reported for this turn is more specific than the transport-level one.
     notice: state.notice && input.code === "connection_lost" ? state.notice : buildNotice(input),
-    messages: state.messages.map((m) => (m.pending ? { ...m, pending: false } : m)),
   };
+}
+
+/** An answer that reached a final state must not be rewritten by a stray or duplicated event. */
+function isSettled(state: ConsoleState, messageId: string): boolean {
+  const status = state.messages.find((m) => m.id === messageId)?.status;
+  return status === "final" || status === "retracted" || status === "interrupted";
 }
 
 function buildNotice(input: NoticeInput): Notice {
@@ -481,11 +580,12 @@ function closeTurn(state: ConsoleState, turnId: string, metrics: TurnMetrics | n
             steps: t.steps.map((s) => (s.status === "running" ? { ...s, status: "failed", error: s.error ?? "Did not finish" } : s)),
           },
     ),
-    messages: state.messages.map((m) =>
-      m.turnId === turnId && m.role === "assistant" && (m.status === "draft" || m.status === "checking")
-        ? { ...m, status: "failed" }
-        : m,
-    ),
+    messages: state.messages.map((m) => {
+      if (m.turnId !== turnId || m.role !== "assistant") return m;
+      const unchecked = m.status === "draft" || m.status === "checking";
+      // A turn cut off without its totals will never reach the transport, so nothing of it may stay hidden.
+      return unchecked || (metrics === null && m.withheld) ? { ...m, status: unchecked ? "failed" : m.status, withheld: false } : m;
+    }),
   };
 }
 
@@ -550,8 +650,8 @@ function upsertAssistant(
     at: event.at,
     status: "draft",
     turnId: turn.id,
-    // A spoken answer is revealed as it is spoken, not before.
-    withheld: turn.mode === "voice",
+    // A spoken answer is revealed as it is spoken, not before: but only while a live transport will speak it.
+    withheld: turn.mode === "voice" && state.voiceLive,
   });
   return { ...state, messages: [...state.messages, update(fresh)] };
 }

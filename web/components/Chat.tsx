@@ -12,6 +12,7 @@ export function Chat({
   state,
   empty,
   onRetry,
+  onStop,
   onDismissNotice,
   onNewSession,
 }: {
@@ -19,16 +20,21 @@ export function Chat({
   /** Shown while the thread is empty. */
   empty: React.ReactNode;
   onRetry: () => void;
+  onStop: () => void;
   onDismissNotice: () => void;
   onNewSession: () => void;
 }) {
-  const { messages, turns, voice, escalation, notice, busy } = state;
+  const { messages, turns, voice, escalation, notice, busy, slow } = state;
   const scroller = useRef<HTMLDivElement>(null);
   const pinned = useRef(true);
+  const lastUserId = useRef<string | null>(null);
 
   const turnById = useMemo(() => new Map(turns.map((turn) => [turn.id, turn])), [turns]);
   const activeTurn = turns.findLast((turn) => turn.status === "running");
-  const preparing = messages.some((m) => m.role === "assistant" && (m.withheld || m.status === "draft" || m.status === "checking"));
+  // Only the running turn counts: an old answer that is still waiting must not hide the "working" line of a new one.
+  const preparing =
+    activeTurn !== undefined &&
+    messages.some((m) => m.turnId === activeTurn.id && m.role === "assistant" && (m.withheld || m.status === "draft" || m.status === "checking"));
   const working = busy && !preparing && !activeTurn?.steps.some((step) => step.status === "running");
 
   // Follow the conversation unless the reader scrolled up; a message they just sent always brings them back.
@@ -39,9 +45,15 @@ export function Chat({
       // A fresh conversation starts at the top, where the customer picker begins.
       element.scrollTop = 0;
       pinned.current = true;
+      lastUserId.current = null;
       return;
     }
-    if (messages.at(-1)?.role === "user") pinned.current = true;
+    // Re-pin only for a message the customer just sent, not whenever the last bubble happens to be theirs.
+    const newestUserId = messages.findLast((m) => m.role === "user")?.key ?? null;
+    if (newestUserId !== lastUserId.current) {
+      lastUserId.current = newestUserId;
+      pinned.current = true;
+    }
     if (pinned.current) element.scrollTop = element.scrollHeight;
   });
 
@@ -90,7 +102,16 @@ export function Chat({
           </p>
         )}
 
-        {notice && <ErrorNotice notice={notice} onRetry={onRetry} onDismiss={onDismissNotice} onNewSession={onNewSession} />}
+        {busy && slow && (
+          <p role="status" className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[14.5px] text-ink-2">
+            Taking longer than usual…
+            <button type="button" onClick={onStop} className="h-8 rounded-[10px] border border-line px-3 text-[13.5px] font-medium hover:border-line-strong hover:text-ink">
+              Stop
+            </button>
+          </p>
+        )}
+
+        {notice && <ErrorNotice notice={notice} busy={busy} onRetry={onRetry} onDismiss={onDismissNotice} onNewSession={onNewSession} />}
       </div>
     </div>
   );

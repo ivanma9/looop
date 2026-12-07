@@ -165,16 +165,17 @@ describe("realtime voice transport", () => {
     });
     await h.flush();
 
-    expect(h.bridge.runTurn).toHaveBeenCalledExactlyOnceWith("What is the SLA on Pro?");
-    expect(h.channel.sent.at(-1)).toEqual({
-      type: "conversation.item.create",
-      item: { type: "function_call_output", call_id: "call_1", output: JSON.stringify({ answer: ANSWER.text }) },
-    });
-    // A response is still active, so asking for the next one now would be rejected.
+    expect(h.bridge.runTurn).toHaveBeenCalledExactlyOnceWith("What is the SLA on Pro?", expect.anything());
+    // A response is still active: nothing is sent until it ends.
     expect(h.channel.sent.some((e) => e.type === "response.create")).toBe(false);
+    expect(functionOutput(h)).toBeUndefined();
 
     h.serverSays({ type: "response.done" });
     await h.flush();
+    expect(h.channel.sent.at(-2)).toEqual({
+      type: "conversation.item.create",
+      item: { type: "function_call_output", call_id: "call_1", output: JSON.stringify({ answer: ANSWER.text }) },
+    });
     expect(h.channel.sent.at(-1)).toEqual({ type: "response.create" });
   });
 
@@ -206,45 +207,285 @@ describe("realtime voice transport", () => {
     expect(JSON.parse(String(functionOutput(h)?.output)).error).toMatch(/unavailable/i);
   });
 
-  it("ties the relayed speech to the backend message and relays the transcript", async () => {
+  it("ties the relayed speech to the backend message and paces the captions to the audio", async () => {
     const h = await connected();
     await startAnswering(h);
 
-    expect(h.agent.at(-1)).toEqual({ messageId: "a1", text: ANSWER.text, final: false });
+    expect(h.agent.at(-1)).toEqual({ messageId: "a1", text: "Pro", final: false });
     expect(h.states.at(-1)).toBe("agent_speaking");
 
+    await vi.advanceTimersByTimeAsync(1_200); // 2.6 words/s: four words have started
+    expect(h.agent.at(-1)).toEqual({ messageId: "a1", text: "Pro plans get a", final: false });
+  });
+
+  it("does not finalise at transcript.done: the audio is still playing until output_audio_buffer.stopped", async () => {
+    const h = await connected();
+    await startAnswering(h);
+
     h.serverSays({ type: "response.output_audio_transcript.done", item_id: "item_1", transcript: ANSWER.text });
+    h.serverSays({ type: "response.done" });
+    await vi.advanceTimersByTimeAsync(500);
+
+    expect(h.agent.some((t) => t.final)).toBe(false);
+    expect(h.states.at(-1)).toBe("agent_speaking");
+
+    h.serverSays({ type: "output_audio_buffer.stopped" });
     expect(h.agent.at(-1)).toEqual({ messageId: "a1", text: ANSWER.text, final: true });
+    expect(h.states.at(-1)).toBe("idle");
+
+    // Nothing is left to interrupt.
+    h.serverSays({ type: "input_audio_buffer.speech_started" });
+    expect(h.bridge.reportInterrupt).not.toHaveBeenCalled();
   });
 
   it("does not blame later small talk on the previous answer", async () => {
     const h = await connected();
     await startAnswering(h);
     h.serverSays({ type: "response.output_audio_transcript.done", item_id: "item_1", transcript: ANSWER.text });
+    h.serverSays({ type: "output_audio_buffer.stopped" });
 
+    h.serverSays({ type: "output_audio_buffer.started" });
     h.serverSays({ type: "response.output_audio_transcript.delta", item_id: "item_2", delta: "You're welcome." });
 
     expect(h.agent.at(-1)?.messageId).toBeNull();
   });
 
-  it("on barge-in, marks the answer interrupted and reports only the words played so far", async () => {
+  it("on barge-in after transcript.done and response.done, still reports only the words that were played", async () => {
     const h = await connected();
     await startAnswering(h);
+    // The documented order: the text arrives faster than the audio plays.
+    h.serverSays({ type: "response.output_audio_transcript.done", item_id: "item_1", transcript: ANSWER.text });
+    h.serverSays({ type: "response.done" });
+    await vi.advanceTimersByTimeAsync(1_200); // audio continues: four words have started
 
-    await vi.advanceTimersByTimeAsync(1_200); // 2.6 words/s: four words have started
     h.serverSays({ type: "input_audio_buffer.speech_started" });
 
     expect(h.bridge.reportInterrupt).toHaveBeenCalledExactlyOnceWith("a1", "Pro plans get a");
     expect(h.agent.at(-1)).toEqual({ messageId: "a1", text: "Pro plans get a", final: true, interrupted: true });
+    expect(h.agent.filter((t) => t.final && !t.interrupted)).toEqual([]);
     expect(h.states.at(-1)).toBe("user_speaking");
 
-    // The server clears the audio it had queued; that must not flip the state away from the user.
+    // The server clears the audio it had queued; that must not flip the state away from the user, nor report twice.
     h.serverSays({ type: "output_audio_buffer.cleared" });
     expect(h.states.at(-1)).toBe("user_speaking");
-
-    // The cut-off answer's transcript finishing late must not "complete" text nobody heard.
-    h.serverSays({ type: "response.output_audio_transcript.done", item_id: "item_1", transcript: ANSWER.text });
+    h.serverSays({ type: "output_audio_buffer.stopped" });
+    expect(h.bridge.reportInterrupt).toHaveBeenCalledOnce();
     expect(h.agent.filter((t) => t.final && !t.interrupted)).toEqual([]);
+  });
+
+  it("treats output_audio_buffer.cleared as the interruption when nothing else announced it", async () => {
+    const h = await connected();
+    await startAnswering(h);
+    h.serverSays({ type: "response.output_audio_transcript.done", item_id: "item_1", transcript: ANSWER.text });
+    await vi.advanceTimersByTimeAsync(400);
+
+    h.serverSays({ type: "output_audio_buffer.cleared" });
+
+    expect(h.bridge.reportInterrupt).toHaveBeenCalledExactlyOnceWith("a1", "Pro plans");
+    expect(h.states.at(-1)).toBe("idle");
+  });
+
+  it("lets the mic button cut in after transcript.done too", async () => {
+    const h = await connected();
+    await startAnswering(h);
+    h.serverSays({ type: "response.output_audio_transcript.done", item_id: "item_1", transcript: ANSWER.text });
+    h.serverSays({ type: "response.done" });
+    await vi.advanceTimersByTimeAsync(400);
+
+    h.transport.interrupt();
+
+    expect(h.bridge.reportInterrupt).toHaveBeenCalledExactlyOnceWith("a1", "Pro plans");
+  });
+
+  it("ignores a late transcript for an item the user already cut off", async () => {
+    const h = await connected();
+    await startAnswering(h);
+    await vi.advanceTimersByTimeAsync(400);
+    h.serverSays({ type: "input_audio_buffer.speech_started" });
+
+    h.serverSays({ type: "response.output_audio_transcript.done", item_id: "item_1", transcript: ANSWER.text });
+
+    expect(h.agent.filter((t) => t.final && !t.interrupted)).toEqual([]);
+  });
+
+  it("drops the answer when the customer cut in while the backend was still working", async () => {
+    let finish: (answer: SpokenAnswer | null) => void = () => undefined;
+    const h = await connected(() => new Promise((resolve) => (finish = resolve)));
+    h.serverSays({ type: "response.created" });
+    h.serverSays({
+      type: "response.function_call_arguments.done",
+      call_id: "call_1",
+      name: "consult_support_agent",
+      arguments: JSON.stringify({ question: "What is the SLA on Pro?" }),
+    });
+    h.serverSays({ type: "response.done" });
+    await h.flush();
+
+    h.serverSays({ type: "input_audio_buffer.speech_started" });
+    finish(ANSWER);
+    await h.flush();
+
+    expect(h.channel.sent.some((e) => e.type === "response.create")).toBe(false);
+    expect(JSON.stringify(h.channel.sent)).not.toContain(ANSWER.text);
+    // It sits in the history, but the customer heard none of it.
+    expect(h.bridge.reportInterrupt).toHaveBeenCalledExactlyOnceWith("a1", "");
+  });
+
+  it("does not ask for a response when the customer cut in while the previous one was still ending", async () => {
+    const h = await connected();
+    h.serverSays({ type: "response.created" });
+    h.serverSays({
+      type: "response.function_call_arguments.done",
+      call_id: "call_1",
+      name: "consult_support_agent",
+      arguments: JSON.stringify({ question: "What is the SLA on Pro?" }),
+    });
+    await h.flush(); // the answer is back and waiting for the active response to end
+
+    h.serverSays({ type: "input_audio_buffer.speech_started" });
+    h.serverSays({ type: "response.done" });
+    await h.flush();
+
+    expect(h.channel.sent.some((e) => e.type === "response.create")).toBe(false);
+    expect(h.bridge.reportInterrupt).toHaveBeenCalledExactlyOnceWith("a1", "");
+  });
+
+  /** The call is answered and response.create sent, but the answer's first transcript delta has not arrived. */
+  async function answerRequested(h: Awaited<ReturnType<typeof connected>>) {
+    h.serverSays({ type: "response.created" });
+    h.serverSays({ type: "output_audio_buffer.started" });
+    h.serverSays({ type: "response.output_audio_transcript.delta", item_id: "filler", delta: "One moment." });
+    h.serverSays({
+      type: "response.function_call_arguments.done",
+      call_id: "call_1",
+      name: "consult_support_agent",
+      arguments: JSON.stringify({ question: "What is the SLA on Pro?" }),
+    });
+    h.serverSays({ type: "response.done" });
+    await h.flush();
+    expect(h.channel.sent.some((e) => e.type === "response.create")).toBe(true);
+  }
+
+  it("treats a barge-in before the answer's first delta as stale when nothing is playing", async () => {
+    const h = await connected();
+    await answerRequested(h);
+    h.serverSays({ type: "output_audio_buffer.stopped" });
+    h.serverSays({ type: "response.output_audio_transcript.done", item_id: "filler", transcript: "One moment." });
+
+    h.serverSays({ type: "input_audio_buffer.speech_started" });
+    expect(h.bridge.reportInterrupt).toHaveBeenCalledExactlyOnceWith("a1", "");
+
+    h.serverSays({ type: "response.created" });
+    h.serverSays({ type: "output_audio_buffer.started" });
+    h.serverSays({ type: "response.output_audio_transcript.delta", item_id: "item_2", delta: "Yes, I'm here," });
+    expect(h.agent.at(-1)?.messageId).toBeNull();
+    h.serverSays({ type: "input_audio_buffer.speech_started" });
+    expect(h.bridge.reportInterrupt).toHaveBeenCalledExactlyOnceWith("a1", "");
+  });
+
+  it("reports the withheld answer when the customer talks over the filler before the answer starts", async () => {
+    const h = await connected();
+    await answerRequested(h);
+
+    h.serverSays({ type: "input_audio_buffer.speech_started" });
+
+    expect(h.bridge.reportInterrupt).toHaveBeenCalledExactlyOnceWith("a1", "");
+    h.serverSays({ type: "response.created" });
+    h.serverSays({ type: "response.output_audio_transcript.delta", item_id: "item_2", delta: "Sure." });
+    expect(h.agent.at(-1)?.messageId).toBeNull();
+  });
+
+  it("waits for the previous response before sending the answer, and sends no answer text if the customer cut in meanwhile", async () => {
+    const h = await connected();
+    h.serverSays({ type: "response.created" });
+    h.serverSays({
+      type: "response.function_call_arguments.done",
+      call_id: "call_1",
+      name: "consult_support_agent",
+      arguments: JSON.stringify({ question: "q" }),
+    });
+    await h.flush();
+    expect(functionOutput(h)).toBeUndefined();
+
+    h.serverSays({ type: "input_audio_buffer.speech_started" });
+    h.serverSays({ type: "response.done" });
+    await h.flush();
+
+    expect(JSON.stringify(h.channel.sent)).not.toContain(ANSWER.text);
+    expect(functionOutput(h)).toMatchObject({ type: "function_call_output", call_id: "call_1" });
+    expect(String(functionOutput(h)?.output)).toContain("interrupted");
+    expect(h.channel.sent.some((e) => e.type === "response.create")).toBe(false);
+  });
+
+  it("ignores a function call from a response that was cancelled", async () => {
+    const h = await connected();
+    h.serverSays({ type: "response.created", response: { id: "resp_1" } });
+    h.serverSays({ type: "input_audio_buffer.speech_started" });
+
+    h.serverSays({
+      type: "response.function_call_arguments.done",
+      response_id: "resp_1",
+      call_id: "call_1",
+      name: "consult_support_agent",
+      arguments: JSON.stringify({ question: "hi" }),
+    });
+    await h.flush();
+    expect(h.bridge.runTurn).not.toHaveBeenCalled();
+
+    h.serverSays({ type: "response.created", response: { id: "resp_2" } });
+    h.serverSays({
+      type: "response.function_call_arguments.done",
+      response_id: "resp_2",
+      call_id: "call_2",
+      name: "consult_support_agent",
+      arguments: JSON.stringify({ question: "hello again" }),
+    });
+    await h.flush();
+    expect(h.bridge.runTurn).toHaveBeenCalledWith("hello again", expect.anything());
+  });
+
+  it("ignores a function call from a response the mic button cancelled", async () => {
+    const h = await connected();
+    h.serverSays({ type: "response.created", response: { id: "resp_1" } });
+
+    h.transport.interrupt();
+    h.serverSays({
+      type: "response.function_call_arguments.done",
+      response_id: "resp_1",
+      call_id: "call_1",
+      name: "consult_support_agent",
+      arguments: JSON.stringify({ question: "hi" }),
+    });
+    await h.flush();
+
+    expect(h.bridge.runTurn).not.toHaveBeenCalled();
+  });
+
+  describe("latency from the end of speech", () => {
+    it("measures speech_stopped to the first audio, and hands the same moment to the backend turn", async () => {
+      const h = await connected();
+      const latency: { speechEndedAt: number; kind: string; at: number }[] = [];
+      h.transport.on("latency", (l) => latency.push(l));
+
+      h.serverSays({ type: "input_audio_buffer.speech_started" });
+      await vi.advanceTimersByTimeAsync(600);
+      h.serverSays({ type: "input_audio_buffer.speech_stopped" });
+      const stoppedAt = Date.now();
+      await vi.advanceTimersByTimeAsync(700);
+      h.serverSays({ type: "response.created" });
+      h.serverSays({ type: "output_audio_buffer.started" });
+
+      expect(latency).toEqual([{ speechEndedAt: stoppedAt, kind: "filler", at: stoppedAt + 700 }]);
+
+      h.serverSays({
+        type: "response.function_call_arguments.done",
+        call_id: "call_1",
+        name: "consult_support_agent",
+        arguments: JSON.stringify({ question: "What is the SLA on Pro?" }),
+      });
+      await h.flush();
+      expect(h.bridge.runTurn).toHaveBeenCalledWith("What is the SLA on Pro?", { speechEndedAt: stoppedAt });
+    });
   });
 
   it("does not report an interruption when the user starts talking while the agent is silent", async () => {

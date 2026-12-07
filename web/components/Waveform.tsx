@@ -25,6 +25,19 @@ export function Waveform({ levelRef, tone }: { levelRef: React.RefObject<number>
     if (!element || !context) return;
 
     const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+    // getComputedStyle every frame forces a style recalculation; the colour only changes with the tone or the theme.
+    const colours = new Map<WaveTone, string>();
+    const colourOf = (tone: WaveTone) => {
+      let colour = colours.get(tone);
+      if (colour === undefined) {
+        colour = getComputedStyle(element).getPropertyValue(TONE_VAR[tone]).trim() || "currentColor";
+        colours.set(tone, colour);
+      }
+      return colour;
+    };
+    const theme = window.matchMedia("(prefers-color-scheme: dark)");
+    const forgetColours = () => colours.clear();
+    theme.addEventListener("change", forgetColours);
     const history = new Float32Array(BARS);
     let width = 0;
     let height = 0;
@@ -54,7 +67,7 @@ export function Waveform({ levelRef, tone }: { levelRef: React.RefObject<number>
       }
 
       context.clearRect(0, 0, width, height);
-      context.fillStyle = getComputedStyle(element).getPropertyValue(TONE_VAR[toneRef.current]).trim() || "currentColor";
+      context.fillStyle = colourOf(toneRef.current);
       const slot = width / BARS;
       const barWidth = Math.max(2, slot * 0.56);
       for (let i = 0; i < BARS; i++) {
@@ -71,6 +84,7 @@ export function Waveform({ levelRef, tone }: { levelRef: React.RefObject<number>
     return () => {
       cancelAnimationFrame(frame);
       observer.disconnect();
+      theme.removeEventListener("change", forgetColours);
     };
   }, [levelRef]);
 

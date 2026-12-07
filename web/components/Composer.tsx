@@ -9,12 +9,15 @@ export function Composer({
   value,
   onChange,
   onSend,
+  onStop,
   busy,
   inputRef,
 }: {
   value: string;
   onChange: (value: string) => void;
   onSend: (text: string) => void;
+  /** Abandons the turn that is running. */
+  onStop: () => void;
   busy: boolean;
   inputRef: React.Ref<HTMLTextAreaElement>;
 }) {
@@ -54,14 +57,25 @@ export function Composer({
           placeholder={busy ? "The agent is working on your last message…" : "Ask about a refund, a plan limit, or an outage"}
           className="field-sizing-content max-h-40 min-h-9 flex-1 resize-none bg-transparent px-2 py-1.5 text-[15.5px] leading-[1.5] outline-none placeholder:text-ink-3"
         />
-        <button
-          type="submit"
-          disabled={!canSend}
-          aria-label="Send message"
-          className="grid size-10 shrink-0 place-items-center rounded-[12px] bg-accent-fill text-on-accent hover:brightness-110 disabled:bg-sunken disabled:text-ink-3 disabled:hover:brightness-100"
-        >
-          <Icon name="send" size={19} />
-        </button>
+        {busy ? (
+          <button
+            type="button"
+            onClick={onStop}
+            aria-label="Stop the agent"
+            className="grid size-10 shrink-0 place-items-center rounded-[12px] border border-danger/50 bg-danger-soft text-danger hover:brightness-95"
+          >
+            <Icon name="stop" size={19} />
+          </button>
+        ) : (
+          <button
+            type="submit"
+            disabled={!canSend}
+            aria-label="Send message"
+            className="grid size-10 shrink-0 place-items-center rounded-[12px] bg-accent-fill text-on-accent hover:brightness-110 disabled:bg-sunken disabled:text-ink-3 disabled:hover:brightness-100"
+          >
+            <Icon name="send" size={19} />
+          </button>
+        )}
       </form>
     </div>
   );

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ApiRequestError, createSession, fetchRealtimeToken, getSession, putChaos } from "../lib/api";
+import { ApiRequestError, createSession, fetchRealtimeToken, getSession, postInterrupt, putChaos } from "../lib/api";
 
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
@@ -76,5 +76,20 @@ describe("requests", () => {
     stubFetch(() => json({ id: "s1" }));
 
     await expect(getSession("s1")).rejects.toThrow();
+  });
+
+  it("encodes the session id in every path it builds", async () => {
+    const fetchMock = stubFetch(() => json({ id: "x" }, 500));
+    const id = "a/b c?d";
+
+    await getSession(id).catch(() => undefined);
+    await putChaos(id, { tools: {}, llm: null, hallucinate: false }).catch(() => undefined);
+    await postInterrupt(id, { messageId: "m1", wordsHeard: 0 }).catch(() => undefined);
+
+    expect(fetchMock.mock.calls.map(([url]) => new URL(String(url)).pathname)).toEqual([
+      "/api/sessions/a%2Fb%20c%3Fd",
+      "/api/sessions/a%2Fb%20c%3Fd/chaos",
+      "/api/sessions/a%2Fb%20c%3Fd/interrupt",
+    ]);
   });
 });

@@ -66,7 +66,8 @@ export function parseAgentEvent(frame: SseFrame): AgentEvent | null {
   return parsed.success ? parsed.data : null;
 }
 
-export async function* readAgentEvents(body: ReadableStream<Uint8Array>): AsyncGenerator<AgentEvent> {
+/** `onActivity` fires for every chunk of bytes, comment-only keep-alive pings included, so silence can be told from a stall. */
+export async function* readAgentEvents(body: ReadableStream<Uint8Array>, onActivity?: () => void): AsyncGenerator<AgentEvent> {
   const reader = body.getReader();
   const decoder = new TextDecoder();
   const parser = createSseParser();
@@ -75,6 +76,7 @@ export async function* readAgentEvents(body: ReadableStream<Uint8Array>): AsyncG
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
+      onActivity?.();
       yield* events(parser.push(decoder.decode(value, { stream: true })));
     }
     yield* events([...parser.push(decoder.decode()), ...parser.flush()]);
@@ -105,7 +107,7 @@ export class TurnHttpError extends Error {
 export async function* streamTurn(
   url: string,
   body: CreateTurnBody,
-  { signal, fetchImpl = fetch }: { signal?: AbortSignal; fetchImpl?: typeof fetch } = {},
+  { signal, fetchImpl = fetch, onActivity }: { signal?: AbortSignal; fetchImpl?: typeof fetch; onActivity?: () => void } = {},
 ): AsyncGenerator<AgentEvent> {
   const response = await fetchImpl(url, {
     method: "POST",
@@ -115,7 +117,8 @@ export async function* streamTurn(
   });
   if (!response.ok) throw await toHttpError(response);
   if (!response.body) throw new Error("The server sent no response body.");
-  yield* readAgentEvents(response.body);
+  onActivity?.();
+  yield* readAgentEvents(response.body, onActivity);
 }
 
 async function toHttpError(response: Response): Promise<TurnHttpError> {

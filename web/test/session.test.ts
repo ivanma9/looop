@@ -61,6 +61,20 @@ describe("openSession", () => {
     expect(storedSessionId()).toBe("s-new");
   });
 
+  it("drops a remembered session whose view no longer matches the contract and starts a new one", async () => {
+    rememberSessionId("s-old");
+    stubServer({
+      "GET /api/sessions/s-old": () => json({ id: "s-old", unexpected: true }),
+      "POST /api/sessions": () => json({ sessionId: "s-new" }),
+      "GET /api/sessions/s-new": () => json(view("s-new")),
+    });
+
+    const opened = await openSession();
+
+    expect(opened.sessionId).toBe("s-new");
+    expect(storedSessionId()).toBe("s-new");
+  });
+
   it("creates and remembers a session on the first visit", async () => {
     stubServer({
       "POST /api/sessions": () => json({ sessionId: "s1" }),

@@ -30,6 +30,8 @@ const Env = z.object({
   REALTIME_MODEL: z.string().default("gpt-realtime-2.1"),
   LATENCY_PROFILE: z.enum(["realistic", "off"]).default("realistic"),
   DAILY_TOKEN_BUDGET: z.coerce.number().int().positive().default(2_000_000),
+  /** Reverse-proxy hops to trust for the client IP (X-Forwarded-For); 0 = off. */
+  TRUST_PROXY: z.coerce.number().int().min(0).default(0),
   MODEL_CACHE_DIR: z.string().default(`${SERVER_DIR}.cache/models`),
 });
 
