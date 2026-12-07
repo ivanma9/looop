@@ -1,0 +1,30 @@
+{
+  "name": "looop-support-agent",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "shared",
+    "server",
+    "web"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "dev": "concurrently -n server,web -c blue,green \"npm run dev -w server\" \"npm run dev -w web\"",
+    "db:up": "docker compose up -d --wait",
+    "db:migrate": "npm run db:migrate -w server",
+    "db:seed": "npm run db:seed -w server",
+    "ingest": "npm run ingest -w server",
+    "setup": "npm run db:up && npm run db:migrate && npm run db:seed && npm run ingest",
+    "test": "npm test -w shared -w server -w web",
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "eval:guardrail": "npm run eval:guardrail -w server"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.7",
+    "concurrently": "^10.1.0",
+    "typescript": "^5.9.3",
+    "vitest": "^5.1.2"
+  }
+}
