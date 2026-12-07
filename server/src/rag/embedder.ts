@@ -24,9 +24,12 @@ export function getEmbedder(): Embedder {
     async embed(texts) {
       if (texts.length === 0) return [];
       extractor ??= load();
-      // shortcut: one forward pass for the whole batch (~70 chunks); split into batches of ~32 once the corpus is much bigger.
-      const output = await (await extractor)(texts, { pooling: "mean", normalize: true });
-      return output.tolist() as number[][];
+      const extract = await extractor;
+      // One text per pass: one pass over all ~70 chunks peaks at ~740 MB (past a 512 MB host), and q8 ranges are
+      // per batch, so batching would make a stored vector depend on its neighbours instead of matching the query path.
+      const vectors: number[][] = [];
+      for (const text of texts) vectors.push(...((await extract([text], { pooling: "mean", normalize: true })).tolist() as number[][]));
+      return vectors;
     },
   };
   return instance;
