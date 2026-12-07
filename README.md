@@ -157,6 +157,12 @@ The threshold sits in the gap between the two, with about a 0.10 margin, and giv
 
 See `.env.example`. Everything is optional locally. `ANTHROPIC_API_KEY` switches the agent to `claude-opus-5-5`, with adaptive thinking, effort set by `CLAUDE_EFFORT`, and server-side refusal fallback. `OPENAI_API_KEY` switches voice to `gpt-realtime-2.1` over WebRTC. `LATENCY_PROFILE=off` removes the simulated delays.
 
+## Deploy
+
+- **Database:** Neon Postgres. The server creates the `vector` extension, schema, demo data and policy embeddings on every start, so no manual migration step.
+- **Server:** Railway, from `railway.json` (Railpack, `npm run start -w server`, health check on `/health`). Set `DATABASE_URL` (Neon, `sslmode=require`), `WEB_ORIGIN` (the Vercel URL) and `TRUST_PROXY=1`. Leave the API keys unset to run mocked.
+- **Web:** Vercel, project root directory `web`, with `NEXT_PUBLIC_API_URL` set to the Railway URL.
+
 ## Known limits
 
 - The mock planner covers refunds, policy and troubleshooting questions, identity and escalation; anything else gets a help message.
