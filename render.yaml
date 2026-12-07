@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: looop-server
+    runtime: node
+    plan: free
+    region: oregon # same region as the Neon database (aws-us-west-2)
+    buildCommand: npm ci --include=dev # tsx runs the server and is a devDependency
+    # exec: node itself gets SIGTERM for graceful shutdown; no npm/tsx wrapper processes, since 512 MB is tight.
+    startCommand: cd server && exec node --import tsx src/index.ts
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: DATABASE_URL
+        sync: false # Neon connection string, entered in the Render dashboard
+      - key: WEB_ORIGIN
+        value: https://looop-ten.vercel.app
+      - key: TRUST_PROXY
+        value: "1"

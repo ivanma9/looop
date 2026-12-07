@@ -31,6 +31,15 @@ describe("getEmbedder", () => {
     expect(cosine(refund, moneyBack)).toBeGreaterThan(cosine(refund, weather) + 0.2);
   });
 
+  it("gives a bulk-embedded text the same vector as embedding it alone, in input order", async () => {
+    const texts = [...Array.from({ length: 9 }, (_, i) => `filler sentence ${i}`), "What's the weather in Paris?", "How do I get a refund?"];
+    const bulk = await embedder.embed(texts);
+    expect(bulk).toHaveLength(11);
+    // Ingest (bulk) and retrieval (one query) must produce identical vectors for identical text.
+    expect(bulk[10]).toEqual((await embedder.embed([texts[10]!]))[0]);
+    expect(bulk[9]).toEqual((await embedder.embed([texts[9]!]))[0]);
+  });
+
   it("embeds nothing without calling the model", async () => {
     expect(await embedder.embed([])).toEqual([]);
   });

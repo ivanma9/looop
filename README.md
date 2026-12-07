@@ -157,6 +157,12 @@ The threshold sits in the gap between the two, with about a 0.10 margin, and giv
 
 See `.env.example`. Everything is optional locally. `ANTHROPIC_API_KEY` switches the agent to `claude-opus-5-5`, with adaptive thinking, effort set by `CLAUDE_EFFORT`, and server-side refusal fallback. `OPENAI_API_KEY` switches voice to `gpt-realtime-2.1` over WebRTC. `LATENCY_PROFILE=off` removes the simulated delays.
 
+## Deploy
+
+- **Database:** Neon Postgres. The server creates the `vector` extension, schema, demo data and policy embeddings on every start, so no manual migration step.
+- **Server:** Render free tier, from the `render.yaml` Blueprint. Enter `DATABASE_URL` (Neon, `sslmode=require`) in the dashboard; `WEB_ORIGIN` and `TRUST_PROXY=1` are preset. Leave the API keys unset to run mocked. The free tier sleeps after 15 idle minutes, so the first request after that takes about a minute.
+- **Web:** Vercel, project root directory `web`, with `NEXT_PUBLIC_API_URL` set to the Render URL.
+
 ## Known limits
 
 - The mock planner covers refunds, policy and troubleshooting questions, identity and escalation; anything else gets a help message.
