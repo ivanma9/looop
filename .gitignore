@@ -8,4 +8,5 @@ dist/
 .next/
 next-env.d.ts
 server/.cache/
+.claude/
 *.tsbuildinfo

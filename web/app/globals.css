@@ -1,26 +1,283 @@
 @import "tailwindcss";
 
-:root {
-  --background: #ffffff;
-  --foreground: #171717;
-}
+/*
+ * Design notes
+ * Subject: a support console where the agent's work is visible and every answer is checked before it counts.
+ * Palette: cool blue-slate neutrals; one cobalt accent for "yours" (your messages, your controls);
+ *   green only means checked, amber means a human is involved, red means retracted or failed,
+ *   and the highlighter yellow is reserved for cited policy text.
+ * Type: Atkinson Hyperlegible, chosen because ticket, order and refund ids (T-8F2K1Q, ORD-5001) must never be misread.
+ * Signature: an answer starts as a dashed, muted draft and settles into a solid rule once the grounding check passes.
+ */
 
-@theme inline {
-  --color-background: var(--background);
-  --color-foreground: var(--foreground);
-  --font-sans: var(--font-geist-sans);
-  --font-mono: var(--font-geist-mono);
+:root {
+  color-scheme: light dark;
+
+  --paper: #f2f5f7;
+  --surface: #ffffff;
+  --sunken: #e8edf1;
+  --ink: #13212d;
+  --ink-2: #44566a;
+  --ink-3: #5a6c7e;
+  --line: #d3dbe2;
+  --line-strong: #b4c0cb;
+
+  --accent: #2748c9;
+  --accent-fill: #2748c9;
+  --on-accent: #ffffff;
+  --accent-soft: #e3e9fc;
+
+  --verified: #17794f;
+  --verified-soft: #ddf3e8;
+  --warn: #8f5300;
+  --warn-soft: #fcebcb;
+  --danger: #b4233c;
+  --danger-soft: #fbe1e6;
+  --marker: #f7e27d;
+
+  --elevation-pop: 0 10px 30px -10px rgb(19 33 45 / 0.28), 0 2px 6px rgb(19 33 45 / 0.08);
 }
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
+    --paper: #0f1a25;
+    --surface: #16232f;
+    --sunken: #0b141d;
+    --ink: #e7eef4;
+    --ink-2: #a9b8c6;
+    --ink-3: #8797a8;
+    --line: #263646;
+    --line-strong: #37495b;
+
+    --accent: #9db0ff;
+    --accent-fill: #4558db;
+    --on-accent: #ffffff;
+    --accent-soft: #1c2a55;
+
+    --verified: #5ccb93;
+    --verified-soft: #12392b;
+    --warn: #edb04a;
+    --warn-soft: #3a2a0f;
+    --danger: #ff8ca0;
+    --danger-soft: #3c1822;
+    --marker: #5c4f12;
+
+    --elevation-pop: 0 12px 34px -10px rgb(0 0 0 / 0.65), 0 2px 8px rgb(0 0 0 / 0.4);
   }
 }
 
-body {
-  background: var(--background);
-  color: var(--foreground);
-  font-family: Arial, Helvetica, sans-serif;
+@theme inline {
+  --color-paper: var(--paper);
+  --color-surface: var(--surface);
+  --color-sunken: var(--sunken);
+  --color-ink: var(--ink);
+  --color-ink-2: var(--ink-2);
+  --color-ink-3: var(--ink-3);
+  --color-line: var(--line);
+  --color-line-strong: var(--line-strong);
+  --color-accent: var(--accent);
+  --color-accent-fill: var(--accent-fill);
+  --color-on-accent: var(--on-accent);
+  --color-accent-soft: var(--accent-soft);
+  --color-verified: var(--verified);
+  --color-verified-soft: var(--verified-soft);
+  --color-warn: var(--warn);
+  --color-warn-soft: var(--warn-soft);
+  --color-danger: var(--danger);
+  --color-danger-soft: var(--danger-soft);
+  --color-marker: var(--marker);
+
+  --font-sans: var(--font-atkinson), ui-sans-serif, system-ui, sans-serif;
+  --font-mono: var(--font-atkinson-mono), ui-monospace, SFMono-Regular, Menlo, monospace;
+  --shadow-pop: var(--elevation-pop);
+}
+
+@layer base {
+  html {
+    -webkit-text-size-adjust: 100%;
+  }
+
+  body {
+    background: var(--paper);
+    color: var(--ink);
+    font-family: var(--font-sans);
+    font-size: 15px;
+    line-height: 1.5;
+  }
+
+  button:not(:disabled),
+  summary,
+  select:not(:disabled) {
+    cursor: pointer;
+  }
+
+  button:disabled {
+    cursor: not-allowed;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+
+  ::selection {
+    background: var(--accent-soft);
+  }
+}
+
+@layer components {
+  .scroll-area {
+    scrollbar-width: thin;
+    scrollbar-color: var(--line-strong) transparent;
+  }
+
+  /* The signature: a reply is a dashed draft until the check passes, then settles. */
+  .reply {
+    border-left: 2px solid var(--line);
+    padding-left: 14px;
+    transition:
+      border-color 0.4s ease,
+      color 0.4s ease;
+  }
+  .reply[data-status="draft"] {
+    border-left-style: dashed;
+    border-left-color: var(--line-strong);
+    color: var(--ink-2);
+  }
+  .reply[data-status="checking"] {
+    border-left-style: dashed;
+    border-left-color: var(--accent);
+    color: var(--ink-2);
+  }
+  .reply[data-status="final"] {
+    border-left-color: var(--verified);
+  }
+  /* Only a reply that settles in front of the reader gets the wash, not history restored on reload. */
+  .reply[data-status="final"][data-fresh="true"] {
+    animation: settle 1.4s ease-out;
+  }
+  .reply[data-status="retracted"] {
+    border-left-color: var(--danger);
+  }
+  .reply[data-status="interrupted"] {
+    border-left-style: dotted;
+    border-left-color: var(--ink-3);
+  }
+  .reply[data-status="failed"] {
+    border-left-style: dashed;
+    border-left-color: var(--danger);
+    color: var(--ink-2);
+  }
+
+  .cite {
+    background-image: linear-gradient(transparent 52%, var(--marker) 52%, var(--marker) 90%, transparent 90%);
+    padding: 0 0.3em;
+    border-radius: 2px;
+  }
+
+  .caret::after {
+    content: "";
+    display: inline-block;
+    width: 2px;
+    height: 1.05em;
+    margin-left: 2px;
+    vertical-align: -0.15em;
+    background: currentColor;
+    animation: caret 1s steps(2, start) infinite;
+  }
+
+  .sweep {
+    position: relative;
+    overflow: hidden;
+    height: 2px;
+    background: var(--line);
+    border-radius: 1px;
+  }
+  .sweep::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    width: 40%;
+    background: var(--accent);
+    animation: sweep 1.3s ease-in-out infinite;
+  }
+
+  .spinner {
+    animation: spin 0.8s linear infinite;
+  }
+
+  /* The vertical rail that connects a turn's steps. */
+  .step {
+    position: relative;
+  }
+  .step:not(:last-child)::before {
+    content: "";
+    position: absolute;
+    left: 9px;
+    top: 22px;
+    bottom: -6px;
+    width: 1px;
+    background: var(--line-strong);
+  }
+
+  .enter {
+    animation: rise 0.22s ease-out;
+  }
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@keyframes caret {
+  to {
+    opacity: 0;
+  }
+}
+@keyframes sweep {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(250%);
+  }
+}
+@keyframes settle {
+  from {
+    background-color: var(--verified-soft);
+  }
+  to {
+    background-color: transparent;
+  }
+}
+@keyframes rise {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
+  /* A frozen spinner and sweep would look broken, so show them as static marks instead. */
+  .spinner {
+    animation: none;
+  }
+  .sweep::after {
+    animation: none;
+    width: 100%;
+    opacity: 0.35;
+  }
 }

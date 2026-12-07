@@ -46,7 +46,8 @@ export function latencyProfile(name: ProfileName = config.LATENCY_PROFILE): Late
 }
 
 export function pick([min, max]: Range): number {
-  return min + Math.random() * (max - min);
+  // min === max covers the `off` profile's [Infinity, Infinity], where the formula gives NaN.
+  return min === max ? min : min + Math.random() * (max - min);
 }
 
 /** Resolves after `ms`; rejects with `signal.reason` as soon as the signal aborts. */

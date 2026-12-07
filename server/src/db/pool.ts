@@ -6,7 +6,8 @@ export type Db = pg.Pool;
 let pool: pg.Pool | undefined;
 
 export function getDb(): Db {
-  pool ??= new pg.Pool({ connectionString: config.DATABASE_URL, max: 10 });
+  // A connection wait longer than 5 s means something is wedged: fail fast instead of hanging a turn.
+  pool ??= new pg.Pool({ connectionString: config.DATABASE_URL, max: 10, connectionTimeoutMillis: 5000 });
   return pool;
 }
 
