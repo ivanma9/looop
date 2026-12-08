@@ -601,4 +601,23 @@ describe("preserved thinking: every request extends the one before it", () => {
       expect(sent[i]!.slice(0, sent[i - 1]!.length), `request ${i + 1}`).toEqual(sent[i - 1]);
     }
   });
+
+  it("a reply with no content saves nothing: an empty assistant message would fail every later request", async () => {
+    const d = makeDeps({ model: scripted(() => message([], "end_turn")) });
+    const sid = await d.store.create();
+    await play(d, sid, "hi");
+    expect((await d.store.get(sid))!.history).toEqual([{ role: "user", content: "hi" }]);
+  });
+});
+
+describe("model failures are diagnosable", () => {
+  it("logs why the model call failed, message only", async () => {
+    const log = { error: vi.fn() };
+    const model = scripted(() => {
+      throw new ModelError("unavailable", "400 thinking blocks cannot be modified");
+    });
+    const d = makeDeps({ model, log });
+    await play(d, await d.store.create(), "hi");
+    expect(log.error.mock.calls).toEqual([[{ reason: "400 thinking blocks cannot be modified" }, "model step failed"]]);
+  });
 });

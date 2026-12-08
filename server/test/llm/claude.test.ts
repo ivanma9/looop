@@ -20,16 +20,35 @@ const apiError = (status: number, headers: Record<string, string> = {}) =>
 describe("buildParams", () => {
   const { req } = request(conversation("What's the SLA?"), { escalated: true });
 
-  it("targets the configured model with the fallback beta, default fallbacks and effort", () => {
+  const configured = config.CLAUDE_MODEL;
+  afterEach(() => {
+    config.CLAUDE_MODEL = configured;
+  });
+
+  it("targets the configured model with its effort", () => {
     expect(buildParams(req)).toMatchObject({
       model: config.CLAUDE_MODEL,
       max_tokens: 4096,
       system: req.system,
-      betas: expect.arrayContaining(["server-side-fallback-2026-07-01"]),
-      fallbacks: "default",
       output_config: { effort: config.CLAUDE_EFFORT },
     });
-    expect(config.CLAUDE_MODEL).toBe("claude-opus-5-5");
+    expect(config.CLAUDE_MODEL).toBe("claude-sonnet-5-5");
+  });
+
+  it("sends no server-side fallback for claude-sonnet-5-5: its fallback model rejects mid-conversation system messages", () => {
+    config.CLAUDE_MODEL = "claude-sonnet-5-5";
+    const params = buildParams(req);
+    expect(Object.keys(params)).not.toContain("fallbacks");
+    expect(params.betas).toEqual(["thinking-binding-controls-2026-08-01"]);
+  });
+
+  it("keeps the fallback beta and default fallbacks for claude-opus-5-5", () => {
+    config.CLAUDE_MODEL = "claude-opus-5-5";
+    expect(buildParams(req)).toMatchObject({
+      model: "claude-opus-5-5",
+      betas: ["server-side-fallback-2026-07-01", "thinking-binding-controls-2026-08-01"],
+      fallbacks: "default",
+    });
   });
 
   it("appends the session note as a trailing system message without touching the history", () => {
@@ -334,13 +353,13 @@ describe("factories", () => {
 
   it("without an API key: the mock model and the lexical checker", async () => {
     const { createModelClient, createGroundingChecker } = await load("");
-    expect(createModelClient()).toMatchObject({ mocked: true, model: "claude-opus-5-5" });
+    expect(createModelClient()).toMatchObject({ mocked: true, model: "claude-sonnet-5-5" });
     expect(createGroundingChecker().constructor.name).toBe("LexicalGroundingChecker");
   });
 
   it("with an API key: the Claude client and the Claude checker", async () => {
     const { createModelClient, createGroundingChecker } = await load("sk-ant-test-key");
-    expect(createModelClient()).toMatchObject({ mocked: false, model: "claude-opus-5-5" });
+    expect(createModelClient()).toMatchObject({ mocked: false, model: "claude-sonnet-5-5" });
     expect(createGroundingChecker().constructor.name).toBe("ClaudeGroundingChecker");
   });
 });

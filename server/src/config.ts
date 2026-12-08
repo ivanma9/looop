@@ -24,7 +24,7 @@ const Env = z.object({
   DATABASE_URL: z.string().default("postgres://postgres:postgres@localhost:5433/support"),
   WEB_ORIGIN: z.string().default("http://localhost:3000"),
   ANTHROPIC_API_KEY: optionalSecret,
-  CLAUDE_MODEL: z.string().default("claude-opus-5-5"),
+  CLAUDE_MODEL: z.string().default("claude-sonnet-5-5"),
   CLAUDE_EFFORT: z.enum(["low", "medium", "high", "xhigh", "max"]).default("medium"),
   OPENAI_API_KEY: optionalSecret,
   REALTIME_MODEL: z.string().default("gpt-realtime-2.1"),

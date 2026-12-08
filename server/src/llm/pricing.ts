@@ -3,6 +3,7 @@ import type { Usage } from "@looop/shared";
 /** USD per million tokens. */
 export const PRICING = {
   "claude-opus-5-5": { input: 4, output: 20, cacheRead: 0.2 },
+  "claude-sonnet-5-5": { input: 2, output: 10, cacheRead: 0.1 },
 } as const;
 
 type PricedModel = keyof typeof PRICING;

@@ -254,7 +254,7 @@ async function execute(deps: AgentDeps, input: TurnInput, emitEvent: Emit, paren
           continue;
         }
         if (err instanceof ModelError) {
-          log.error(err, "model step failed");
+          log.error({ reason: err.message }, "model step failed"); // the message only
           if (err.kind === "timeout") fail("llm_timeout", "The model took too long to respond.", true);
           else if (err.kind === "rate_limited") fail("rate_limited", "The model is rate limited right now.", true, err.retryAfterMs);
           else if (err.kind === "refusal") fail("llm_unavailable", "The assistant couldn't answer that request.", false);
@@ -421,10 +421,13 @@ async function execute(deps: AgentDeps, input: TurnInput, emitEvent: Emit, paren
       const message = await modelStep(note);
       if (!message) break;
       // The note was the last thing the model saw before this reply: keep it, or the reply's thinking no longer matches the history.
-      messages.push(
-        { role: "system", content: note },
-        { role: "assistant", content: message.content as Anthropic.Beta.BetaContentBlockParam[] },
-      );
+      // An empty reply saves neither: an empty assistant message would fail every later request.
+      if (message.content.length > 0) {
+        messages.push(
+          { role: "system", content: note },
+          { role: "assistant", content: message.content as Anthropic.Beta.BetaContentBlockParam[] },
+        );
+      }
 
       const calls = message.content.filter((b): b is Anthropic.Beta.BetaToolUseBlock => b.type === "tool_use");
       if (calls.length === 0) {

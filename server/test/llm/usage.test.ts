@@ -31,6 +31,12 @@ describe("costUsd", () => {
     expect(costUsd("claude-opus-5-5", usage({ cacheReadTokens: 1_000_000 }))).toBeCloseTo(0.2, 10);
   });
 
+  it("prices claude-sonnet-5-5 at $12.00 per 1M input + 1M output and $0.10 per 1M cache reads", () => {
+    const cost = costUsd("claude-sonnet-5-5", usage({ inputTokens: 1_000_000, outputTokens: 1_000_000 }));
+    expect(cost).toBeCloseTo(12, 10);
+    expect(costUsd("claude-sonnet-5-5", usage({ cacheReadTokens: 1_000_000 }))).toBeCloseTo(0.1, 10);
+  });
+
   it("publishes the price table in USD per million tokens", () => {
     expect(PRICING["claude-opus-5-5"]).toEqual({ input: 4, output: 20, cacheRead: 0.2 });
   });

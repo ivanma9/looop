@@ -5,10 +5,12 @@ import { ModelError, type ModelClient, type ModelRequest } from "./types";
 const DEFAULT_RETRY_AFTER_MS = 2000;
 
 /**
- * The request for one agent step. Thinking is always on for this model, so there is deliberately no
- * `budget_tokens` or `temperature`, and no forced `tool_choice` (it returns a 400).
+ * The request for one agent step. Thinking is adaptive (also the model's default; named only to set `block_binding`),
+ * with no `budget_tokens` or `temperature`, and no forced `tool_choice` (it returns a 400).
  */
 export function buildParams(req: ModelRequest) {
+  // Not on claude-sonnet-5-5: its fallback model rejects mid-conversation system messages.
+  const fallback = config.CLAUDE_MODEL !== "claude-sonnet-5-5";
   return {
     model: config.CLAUDE_MODEL,
     max_tokens: 4096,
@@ -21,8 +23,8 @@ export function buildParams(req: ModelRequest) {
     // shortcut: past 10 user turns every step loses all earlier thinking, the current tool round's too; strip older turns' thinking if long sessions matter.
     thinking: { type: "adaptive", block_binding: { prefix_mismatch_behavior: "drop_block" } },
     output_config: { effort: config.CLAUDE_EFFORT },
-    betas: ["server-side-fallback-2026-07-01", "thinking-binding-controls-2026-08-01"],
-    fallbacks: "default",
+    betas: [...(fallback ? ["server-side-fallback-2026-07-01"] : []), "thinking-binding-controls-2026-08-01"],
+    ...(fallback && { fallbacks: "default" as const }),
   } satisfies Anthropic.Beta.MessageCreateParamsNonStreaming;
 }
 

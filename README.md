@@ -2,7 +2,7 @@
 
 A customer-support AI agent with streaming chat and live voice. It chains tools (verify the customer → retrieve tier-specific policy → act), grounds every answer in retrieved policy, escalates to a human when it isn't confident, and shows its work in an observability drawer.
 
-> **Model calls are mocked until API keys are added.** The mock planner follows Claude's exact tool-calling and streaming shapes at realistic latency (≈0.7 s to first token, ≈60 tokens/s, 150–800 ms per tool), with token counts and costs estimated at Claude Opus 5.5 prices. Retrieval, guardrails, tools, database and UI are all real. Set `ANTHROPIC_API_KEY` to switch the agent to Claude, and `OPENAI_API_KEY` to switch voice from simulated to OpenAI Realtime.
+> **Model calls are mocked until API keys are added.** The mock planner follows Claude's exact tool-calling and streaming shapes at realistic latency (≈0.7 s to first token, ≈60 tokens/s, 150–800 ms per tool), with token counts and costs estimated at Claude Sonnet 5.5 prices. Retrieval, guardrails, tools, database and UI are all real. Set `ANTHROPIC_API_KEY` to switch the agent to Claude, and `OPENAI_API_KEY` to switch voice from simulated to OpenAI Realtime.
 
 ## Quick start
 
@@ -155,7 +155,7 @@ The threshold sits in the gap between the two, with about a 0.10 margin, and giv
 
 ## Configuration
 
-See `.env.example`. Everything is optional locally. `ANTHROPIC_API_KEY` switches the agent to `claude-opus-5-5`, with adaptive thinking, effort set by `CLAUDE_EFFORT`, and server-side refusal fallback. `OPENAI_API_KEY` switches voice to `gpt-realtime-2.1` over WebRTC. `LATENCY_PROFILE=off` removes the simulated delays.
+See `.env.example`. Everything is optional locally. `ANTHROPIC_API_KEY` switches the agent to `claude-sonnet-5-5`, with adaptive thinking, effort set by `CLAUDE_EFFORT`. Server-side refusal fallback is on for other `CLAUDE_MODEL` values, not for `claude-sonnet-5-5`. `OPENAI_API_KEY` switches voice to `gpt-realtime-2.1` over WebRTC. `LATENCY_PROFILE=off` removes the simulated delays.
 
 ## Deploy
 
