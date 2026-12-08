@@ -6,7 +6,7 @@ const DEFAULT_RETRY_AFTER_MS = 2000;
 
 /**
  * The request for one agent step. Thinking is always on for this model, so there is deliberately no
- * `thinking`, `budget_tokens` or `temperature`, and no forced `tool_choice` (it returns a 400).
+ * `budget_tokens` or `temperature`, and no forced `tool_choice` (it returns a 400).
  */
 export function buildParams(req: ModelRequest) {
   return {
@@ -15,9 +15,13 @@ export function buildParams(req: ModelRequest) {
     system: req.system,
     tools: req.tools.map((tool) => ({ ...tool, eager_input_streaming: true })),
     // The session state rides as a trailing system message, so system, tools and history stay cacheable.
+    // The orchestrator keeps each note in the history next to the reply it produced, so the history stays append-only.
     messages: [...req.messages, { role: "system", content: req.sessionNote }],
+    // Trimming old turns (recentMessages) edits the history the earlier thinking blocks were bound to: drop those blocks, don't 400.
+    // shortcut: past 10 user turns every step loses all earlier thinking, the current tool round's too; strip older turns' thinking if long sessions matter.
+    thinking: { type: "adaptive", block_binding: { prefix_mismatch_behavior: "drop_block" } },
     output_config: { effort: config.CLAUDE_EFFORT },
-    betas: ["server-side-fallback-2026-07-01"],
+    betas: ["server-side-fallback-2026-07-01", "thinking-binding-controls-2026-08-01"],
     fallbacks: "default",
   } satisfies Anthropic.Beta.MessageCreateParamsNonStreaming;
 }

@@ -5,7 +5,7 @@ export interface ModelRequest {
   system: string;
   /** Persisted history plus this turn so far. Never mutated by the client. */
   messages: Anthropic.Beta.BetaMessageParam[];
-  /** JSON session state (verified customer, escalation). Sent as a trailing system message; never persisted. */
+  /** JSON session state (verified customer, escalation). Sent as a trailing system message; the orchestrator stores it with the reply it produced. */
   sessionNote: string;
   tools: Anthropic.Beta.BetaTool[];
   signal: AbortSignal;
