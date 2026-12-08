@@ -1,28 +1,30 @@
 import Anthropic from "@anthropic-ai/sdk";
 import { config } from "../config";
-import { ModelError, noteToAppend, type ModelClient, type ModelRequest } from "./types";
+import { ModelError, type ModelClient, type ModelRequest } from "./types";
 
 const DEFAULT_RETRY_AFTER_MS = 2000;
 
 /**
- * The request for one agent step. Thinking is left at the model's default (adaptive), so there is deliberately
- * no `thinking`, `budget_tokens` or `temperature`, and no forced `tool_choice` (it returns a 400).
+ * The request for one agent step. Thinking is adaptive (also the model's default; named only to set `block_binding`),
+ * with no `budget_tokens` or `temperature`, and no forced `tool_choice` (it returns a 400).
  */
 export function buildParams(req: ModelRequest) {
+  // Not on claude-sonnet-5-5: its fallback model rejects mid-conversation system messages.
+  const fallback = config.CLAUDE_MODEL !== "claude-sonnet-5-5";
   return {
     model: config.CLAUDE_MODEL,
     max_tokens: 4096,
     system: req.system,
     tools: req.tools.map((tool) => ({ ...tool, eager_input_streaming: true })),
-    // The session state rides as a system message. The orchestrator saves it with the reply, so history is only
-    // ever appended to: a thinking block is rejected if anything before it changes.
-    messages: [...req.messages, ...noteToAppend(req.messages, req.sessionNote)],
+    // The session state rides as a trailing system message, so system, tools and history stay cacheable.
+    // The orchestrator keeps each note in the history next to the reply it produced, so the history stays append-only.
+    messages: [...req.messages, { role: "system", content: req.sessionNote }],
+    // Trimming old turns (recentMessages) edits the history the earlier thinking blocks were bound to: drop those blocks, don't 400.
+    // shortcut: past 10 user turns every step loses all earlier thinking, the current tool round's too; strip older turns' thinking if long sessions matter.
+    thinking: { type: "adaptive", block_binding: { prefix_mismatch_behavior: "drop_block" } },
     output_config: { effort: config.CLAUDE_EFFORT },
-    // Not on claude-sonnet-5-5: its fallback model rejects mid-conversation system messages.
-    ...(config.CLAUDE_MODEL !== "claude-sonnet-5-5" && {
-      betas: ["server-side-fallback-2026-07-01"],
-      fallbacks: "default" as const,
-    }),
+    betas: [...(fallback ? ["server-side-fallback-2026-07-01"] : []), "thinking-binding-controls-2026-08-01"],
+    ...(fallback && { fallbacks: "default" as const }),
   } satisfies Anthropic.Beta.MessageCreateParamsNonStreaming;
 }
 
