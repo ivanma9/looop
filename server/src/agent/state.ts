@@ -20,11 +20,24 @@ const KEEP_USER_TURNS = 10;
 const isUserText = (m: Anthropic.Beta.BetaMessageParam) =>
   m.role === "user" && (typeof m.content === "string" || !m.content.some((b) => b.type === "tool_result"));
 
-/** The part of the history sent to the model: the last 10 user turns, cut at a user text message so tool_use/tool_result pairs stay whole. */
+/** A thinking block is only valid after the exact history that produced it, so one that outlives a cut must go. */
+function withoutThinking(m: Anthropic.Beta.BetaMessageParam): Anthropic.Beta.BetaMessageParam {
+  if (m.role !== "assistant" || typeof m.content === "string") return m;
+  const content = m.content.filter((b) => b.type !== "thinking" && b.type !== "redacted_thinking");
+  // Not empty (a 400) and not dropped (its session note would then sit directly before a user message, also a 400).
+  return { ...m, content: content.length ? content : [{ type: "text", text: "(no reply)" }] };
+}
+
+/**
+ * The part of the history sent to the model: the last 10 user turns, cut at a user text message so tool_use/tool_result
+ * pairs stay whole. Once turns are dropped, only the current turn keeps its thinking.
+ */
 export function recentMessages(messages: Anthropic.Beta.BetaMessageParam[]): Anthropic.Beta.BetaMessageParam[] {
   const starts = messages.flatMap((m, i) => (isUserText(m) ? [i] : []));
   const from = starts.at(-KEEP_USER_TURNS) ?? 0;
-  return from === 0 ? messages : messages.slice(from);
+  if (from === 0) return messages;
+  const current = starts.at(-1)!;
+  return messages.slice(from).map((m, i) => (from + i < current ? withoutThinking(m) : m));
 }
 
 export interface Session {
@@ -40,7 +53,11 @@ export const newState = (): AgentSessionState => ({
   chaos: ChaosConfig.parse({}),
 });
 
-/** The JSON the model reads as the trailing system message. Rebuilt every step so a fresh verification shows up at once. */
+/** Postgres jsonb reorders object keys, which would make an unchanged note look new and be appended again. */
+const sortKeys = (_key: string, value: unknown) =>
+  value && typeof value === "object" && !Array.isArray(value) ? Object.fromEntries(Object.entries(value).sort()) : value;
+
+/** The JSON the model reads as a system message. Rebuilt every step so a fresh verification shows up at once. */
 export function sessionNote(
   state: AgentSessionState,
   once: {
@@ -56,5 +73,5 @@ export function sessionNote(
     ...(once.retracted && { retractedAnswer: once.retracted }),
     ...(once.unchecked && { uncheckedAnswer: once.unchecked }),
     ...((state.verifyNoMatch ?? 0) >= VERIFY_LOCK_AT && { verificationLocked: true }),
-  });
+  }, sortKeys);
 }

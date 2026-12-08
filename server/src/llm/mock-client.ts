@@ -1,11 +1,11 @@
 import type Anthropic from "@anthropic-ai/sdk";
+import { config } from "../config";
 import { latencyProfile, pick, type LatencyProfile, type ProfileName } from "./latency";
 import { planStep, type Plan } from "./mock-planner";
 import type { ModelClient, ModelRequest } from "./types";
 import { estimateTokens } from "./usage";
 import { wait } from "./wait";
 
-const MOCK_MODEL = "claude-opus-5-5";
 const CHARS_PER_TOKEN = 4;
 
 /**
@@ -13,7 +13,7 @@ const CHARS_PER_TOKEN = 4;
  * tool-calling message shape. What it says comes from mock-planner.ts.
  */
 export class MockModelClient implements ModelClient {
-  readonly model = MOCK_MODEL;
+  readonly model = config.CLAUDE_MODEL;
   readonly mocked = true;
   private readonly profile: LatencyProfile;
   private messageSeq = 0;
@@ -53,7 +53,7 @@ export class MockModelClient implements ModelClient {
       id: `msg_mock_${++this.messageSeq}`,
       type: "message",
       role: "assistant",
-      model: MOCK_MODEL,
+      model: this.model,
       content,
       stop_reason: tool ? "tool_use" : "end_turn",
       stop_sequence: null,

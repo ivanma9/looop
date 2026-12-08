@@ -193,7 +193,8 @@ describe("failures", () => {
     const events = await play(makeDeps({ model: odd }), sid, "hello");
     expect(only(events, "tool.started")).toHaveLength(0);
     const { history } = (await deps.store.get(sid))!;
-    const result = (history[2]!.content as Anthropic.Beta.BetaToolResultBlockParam[])[0]!;
+    const results = history.find((m) => m.role === "user" && Array.isArray(m.content))!.content;
+    const result = (results as Anthropic.Beta.BetaToolResultBlockParam[])[0]!;
     expect(result).toMatchObject({ type: "tool_result", is_error: true });
   });
 

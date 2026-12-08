@@ -18,7 +18,7 @@ import { hasClaims } from "../guardrails/text";
 import { sleep } from "../llm/latency";
 import { withChaos } from "../llm/chaos-client";
 import { costUsd } from "../llm/pricing";
-import { ModelError, type GroundingChecker, type GroundingVerdict, type ModelClient } from "../llm/types";
+import { ModelError, noteToAppend, type GroundingChecker, type GroundingVerdict, type ModelClient } from "../llm/types";
 import { usageFromMessage } from "../llm/usage";
 import type { Retriever } from "../rag/types";
 import { toolSchemasForModel } from "../tools/registry";
@@ -210,12 +210,14 @@ async function execute(deps: AgentDeps, input: TurnInput, emitEvent: Emit, paren
       const started = Date.now();
       const t0 = performance.now();
       let streamed = "";
+      const sent = recentMessages(messages); // the full history is persisted; only the request is trimmed
+      const note = sessionNote(state, { interrupted, retracted, unchecked });
       startTimer();
       try {
         const message = await model.createTurn({
           system: SYSTEM_PROMPT,
-          messages: recentMessages(messages), // the full history is persisted; only the request is trimmed
-          sessionNote: sessionNote(state, { interrupted, retracted, unchecked }),
+          messages: sent,
+          sessionNote: note,
           tools,
           signal: turn.signal,
           onText(delta) {
@@ -237,6 +239,11 @@ async function execute(deps: AgentDeps, input: TurnInput, emitEvent: Emit, paren
           lastMessages: messages.slice(-2),
           stopReason: message.stop_reason,
         }, { usage: stepUsage, costUsd: stepCost });
+        // Saved as sent, note then reply, and only on success: a note left before the next user message is a 400,
+        // as is an empty assistant message.
+        if (message.content.length > 0) {
+          messages.push(...noteToAppend(sent, note), { role: "assistant", content: message.content as Anthropic.Beta.BetaContentBlockParam[] });
+        }
         return message;
       } catch (err) {
         stopTimer();
@@ -252,8 +259,11 @@ async function execute(deps: AgentDeps, input: TurnInput, emitEvent: Emit, paren
         if (err instanceof ModelError) {
           if (err.kind === "timeout") fail("llm_timeout", "The model took too long to respond.", true);
           else if (err.kind === "rate_limited") fail("rate_limited", "The model is rate limited right now.", true, err.retryAfterMs);
-          else if (err.kind === "refusal") fail("llm_unavailable", "The assistant couldn't answer that request.", false);
-          else fail("llm_unavailable", "The model is unavailable right now.", true);
+          else {
+            log.error({ reason: err.message }, "model request failed"); // the message only, never the request
+            if (err.kind === "refusal") fail("llm_unavailable", "The assistant couldn't answer that request.", false);
+            else fail("llm_unavailable", "The model is unavailable right now.", true);
+          }
         } else {
           log.error(err, "agent step failed");
           fail("internal", "Something went wrong on our side.", true);
@@ -414,7 +424,6 @@ async function execute(deps: AgentDeps, input: TurnInput, emitEvent: Emit, paren
     steps: for (let step = 0; step < MAX_STEPS; step++) {
       const message = await modelStep();
       if (!message) break;
-      messages.push({ role: "assistant", content: message.content as Anthropic.Beta.BetaContentBlockParam[] });
 
       const calls = message.content.filter((b): b is Anthropic.Beta.BetaToolUseBlock => b.type === "tool_use");
       if (calls.length === 0) {

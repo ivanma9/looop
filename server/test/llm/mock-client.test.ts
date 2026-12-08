@@ -2,6 +2,7 @@ import type Anthropic from "@anthropic-ai/sdk";
 import { RefundDenialReason, TOOL_SCHEMAS, type ToolName } from "@looop/shared";
 import { describe, expect, it } from "vitest";
 import { LexicalGroundingChecker } from "../../src/guardrails/grounding";
+import { config } from "../../src/config";
 import { MockModelClient } from "../../src/llm/mock-client";
 import { ModelError } from "../../src/llm/types";
 import { estimateTokens, usageFromMessage } from "../../src/llm/usage";
@@ -516,12 +517,24 @@ describe("message shape, ids and usage", () => {
     const fresh = new MockModelClient();
     const a = await run(fresh, conversation(REFUND_TEXT));
     const b = await run(fresh, conversation(SLA_QUESTION));
-    expect(a.message).toMatchObject({ type: "message", role: "assistant", model: "claude-opus-5-5", stop_reason: "tool_use" });
+    expect(a.message).toMatchObject({ type: "message", role: "assistant", model: "claude-sonnet-5-5", stop_reason: "tool_use" });
     expect(a.message.id).toMatch(/^msg_mock_\d+$/);
     expect(a.message.content.map((c) => c.type)).toEqual(["text", "tool_use"]);
     expect(a.toolUse?.id).toBe("toolu_mock_1");
     expect(b.toolUse?.id).toBe("toolu_mock_2");
-    expect(fresh).toMatchObject({ model: "claude-opus-5-5", mocked: true });
+    expect(fresh).toMatchObject({ model: "claude-sonnet-5-5", mocked: true });
+  });
+
+  it("reports the configured model, so traces and costs match what a key would use", async () => {
+    const configured = config.CLAUDE_MODEL;
+    config.CLAUDE_MODEL = "claude-opus-5-5";
+    try {
+      const client = new MockModelClient();
+      expect(client.model).toBe("claude-opus-5-5");
+      expect((await run(client, conversation(SLA_QUESTION))).message.model).toBe("claude-opus-5-5");
+    } finally {
+      config.CLAUDE_MODEL = configured;
+    }
   });
 
   it("estimates usage as ceil(chars / 4) over what was sent and what came back", async () => {

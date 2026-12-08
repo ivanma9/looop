@@ -78,7 +78,7 @@ describe("sessions", () => {
       customer: null,
       escalatedTicketId: null,
       transcript: [],
-      models: { agent: "claude-opus-5-5", agentMocked: true, voice: "simulated" },
+      models: { agent: "claude-sonnet-5-5", agentMocked: true, voice: "simulated" },
     });
     const missing = await a.inject({ method: "GET", url: "/api/sessions/nope" });
     expect(missing.statusCode).toBe(404);

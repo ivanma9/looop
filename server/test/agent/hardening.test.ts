@@ -8,8 +8,9 @@ import { SYSTEM_PROMPT } from "../../src/agent/prompt";
 import { closeDb, getDb } from "../../src/db/pool";
 import { seedDemoData } from "../../src/db/seed";
 import { LexicalGroundingChecker } from "../../src/guardrails/grounding";
+import { buildParams } from "../../src/llm/claude-client";
 import { MockModelClient } from "../../src/llm/mock-client";
-import { ModelError, type GroundingChecker, type GroundingVerdict, type ModelClient } from "../../src/llm/types";
+import { ModelError, type GroundingChecker, type GroundingVerdict, type ModelClient, type ModelRequest } from "../../src/llm/types";
 import { getEmbedder } from "../../src/rag/embedder";
 import { ingestPolicies } from "../../src/rag/ingest";
 import { refundRows, ticketRows, verifiedAs } from "../tools/helpers";
@@ -582,5 +583,114 @@ describe("review follow-ups", () => {
     expect(toolResults(h)[0]).toMatchObject({ is_error: true });
     expect(toolResults(h)[1]!.is_error).not.toBe(true);
     expect(one(events, "turn.finished").outcome).toBe("failed");
+  });
+});
+
+describe("10. history is append-only: the API rejects replayed thinking after any edit", () => {
+  type Msg = Anthropic.Beta.BetaMessageParam;
+  type Block = Anthropic.Beta.BetaContentBlock;
+  const thinking = (n: number) => ({ type: "thinking", thinking: "", signature: `sig-${n}` }) as Block;
+  const redacted = { type: "redacted_thinking", data: "opaque" } as Block;
+  const text = (t: string) => ({ type: "text", text: t, citations: null }) as Block;
+
+  /** A scripted model that also records each request exactly as the real client would send it. */
+  const recording = (reply: (req: ModelRequest, n: number) => Anthropic.Beta.BetaMessage) => {
+    const sent: Msg[][] = [];
+    const replies: Anthropic.Beta.BetaMessage[] = [];
+    const model = scripted((req, n) => {
+      sent.push(structuredClone(buildParams(req).messages) as Msg[]);
+      const r = reply(req, n);
+      replies.push(r);
+      return r;
+    });
+    return { model, sent, replies };
+  };
+  const answer = (n: number) => message([thinking(n), text("Okay.")], "end_turn");
+  const systemBeforeUser = (messages: Msg[]) => messages.filter((m, i) => m.role === "system" && messages[i + 1]?.role === "user");
+  const thinkingIn = (messages: Msg[]) => blocks(messages).filter((b) => b.type === "thinking" || b.type === "redacted_thinking");
+
+  it("every request starts with exactly the previous request's messages and its reply", async () => {
+    const { model, sent, replies } = recording((_req, n) =>
+      n === 1 || n === 3 ? message([thinking(n), toolBlock("verify_customer", AVA)], "tool_use") : answer(n),
+    );
+    const d = makeDeps({ model, grounding: spyChecker() });
+    const sid = await d.store.create();
+    for (const q of ["I'm ava@example.com, order ORD-5001", "check again", "thanks"]) await play(d, sid, q);
+
+    expect(sent).toHaveLength(5);
+    for (let i = 1; i < sent.length; i++) {
+      const expected = [...sent[i - 1]!, { role: "assistant", content: replies[i - 1]!.content }];
+      expect(sent[i]!.slice(0, expected.length), `request ${i + 1}`).toEqual(expected);
+    }
+    // sent once when it changes (anonymous, then verified), not again after every tool result or turn
+    expect(sent.at(-1)!.filter((m) => m.role === "system")).toHaveLength(2);
+    expect((await d.store.get(sid))!.history).toEqual([...sent.at(-1)!, { role: "assistant", content: replies.at(-1)!.content }]);
+  });
+
+  it("a failed step saves no system message, so none ends up directly before a user message", async () => {
+    const { model, sent } = recording((_req, n) => {
+      if (n === 1 || n === 4) throw new ModelError("unavailable", "boom");
+      if (n === 3) return message([thinking(n), toolBlock("verify_customer", AVA)], "tool_use"); // changes the note, then step 4 fails
+      return answer(n);
+    });
+    const d = makeDeps({ model, grounding: spyChecker() });
+    const sid = await d.store.create();
+    for (const q of ["one", "two", "three", "four"]) await play(d, sid, q);
+
+    const { history } = (await d.store.get(sid))!;
+    for (const messages of [...sent, history]) expect(systemBeforeUser(messages)).toEqual([]);
+    expect(history.map((m) => m.role)).toEqual([
+      "user", // one: failed
+      "user", "system", "assistant", // two
+      "user", "assistant", "user", // three: tool step saved, second step failed
+      "user", "system", "assistant", // four: the note changed with the verification
+    ]);
+  });
+
+  it("past the 10-turn window: earlier thinking is stripped, the current turn keeps its own", async () => {
+    const { model, sent, replies } = recording((_req, n) => {
+      if (n === 5) return message([thinking(n)], "end_turn"); // nothing left once stripped
+      if (n === 6) return message([redacted, text("Okay.")], "end_turn");
+      if (n === 12) return message([thinking(n), toolBlock("verify_customer", AVA)], "tool_use");
+      return answer(n);
+    });
+    const d = makeDeps({ model, grounding: spyChecker() });
+    const sid = await d.store.create();
+    for (let i = 1; i <= 12; i++) await play(d, sid, `q${i}`);
+
+    expect(thinkingIn(sent[9]!)).toHaveLength(9); // turn 10: nothing dropped yet, nothing stripped
+    for (const request of sent.slice(10)) {
+      expect(request[0]!.role).toBe("user");
+      const current = request.findLastIndex((m) => m.role === "user" && typeof m.content === "string");
+      expect(thinkingIn(request.slice(0, current))).toEqual([]);
+      expect(request.filter((m) => m.role === "assistant" && m.content.length === 0)).toEqual([]);
+      expect(systemBeforeUser(request)).toEqual([]);
+    }
+    expect(thinkingIn(sent.at(-1)!)).toEqual([thinking(12)]); // the current turn's tool step
+    // and it stays valid only if, inside the windowed turn too, the next request is the previous one plus its reply
+    const [first, second] = sent.slice(-2) as [Msg[], Msg[]];
+    expect(second.slice(0, first.length + 1)).toEqual([...first, { role: "assistant", content: replies.at(-2)!.content }]);
+    expect(thinkingIn((await d.store.get(sid))!.history)).toHaveLength(13); // storage is untouched
+  });
+
+  it("a reply with no content saves nothing: an empty assistant message would fail every later request", async () => {
+    const d = makeDeps({ model: scripted(() => message([], "end_turn")) });
+    const sid = await d.store.create();
+    await play(d, sid, "hi");
+    expect((await d.store.get(sid))!.history).toEqual([{ role: "user", content: "hi" }]);
+  });
+
+  it("logs why the model call failed, message only", async () => {
+    const log = { error: vi.fn() };
+    const model = scripted(() => {
+      throw new ModelError("unavailable", "400 thinking blocks cannot be modified");
+    });
+    const d = makeDeps({ model, log });
+    await play(d, await d.store.create(), "hi");
+    expect(log.error).toHaveBeenCalledWith({ reason: "400 thinking blocks cannot be modified" }, "model request failed");
+  });
+
+  it("the system prompt points the model at the latest session note", () => {
+    expect(SYSTEM_PROMPT).toMatch(/latest session note/i);
   });
 });

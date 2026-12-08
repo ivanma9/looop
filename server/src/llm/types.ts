@@ -3,13 +3,18 @@ import type { PolicyHit, Usage } from "@looop/shared";
 
 export interface ModelRequest {
   system: string;
-  /** Persisted history plus this turn so far. Never mutated by the client. */
+  /** The recent history (saved session notes included) plus this turn so far. Never mutated by the client. */
   messages: Anthropic.Beta.BetaMessageParam[];
-  /** JSON session state (verified customer, escalation). Sent as a trailing system message; never persisted. */
+  /** JSON session state (verified customer, escalation). Added as a system message by `noteToAppend`. */
   sessionNote: string;
   tools: Anthropic.Beta.BetaTool[];
   signal: AbortSignal;
   onText(delta: string): void;
+}
+
+/** The system message that goes after `messages`: none when the last note in them already says the same. */
+export function noteToAppend(messages: Anthropic.Beta.BetaMessageParam[], note: string): Anthropic.Beta.BetaMessageParam[] {
+  return messages.findLast((m) => m.role === "system")?.content === note ? [] : [{ role: "system", content: note }];
 }
 
 export interface ModelClient {

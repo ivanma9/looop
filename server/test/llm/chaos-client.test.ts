@@ -26,7 +26,7 @@ describe("withChaos", () => {
   it("passes requests and identity through when no fault is set", async () => {
     const inner = spyClient();
     const wrapped = withChaos(inner, () => chaos());
-    expect(wrapped).toMatchObject({ model: "claude-opus-5-5", mocked: true });
+    expect(wrapped).toMatchObject({ model: "claude-sonnet-5-5", mocked: true });
     const { req } = request(messages);
     const message = await wrapped.createTurn(req);
     expect(message.stop_reason).toBe("tool_use");

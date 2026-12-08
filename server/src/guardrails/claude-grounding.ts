@@ -44,7 +44,7 @@ export class ClaudeGroundingChecker implements GroundingChecker {
       message = await this.sdk.messages.parse(
         {
           model: config.CLAUDE_MODEL,
-          // Thinking is always on for this model and counts against max_tokens: leave room for the verdict after it.
+          // Thinking is on by default and counts against max_tokens: leave room for the verdict after it.
           max_tokens: 4096,
           system: SYSTEM,
           messages: [{ role: "user", content: buildGroundingPrompt(answer, evidence) }],

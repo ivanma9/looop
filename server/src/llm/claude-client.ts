@@ -1,12 +1,12 @@
 import Anthropic from "@anthropic-ai/sdk";
 import { config } from "../config";
-import { ModelError, type ModelClient, type ModelRequest } from "./types";
+import { ModelError, noteToAppend, type ModelClient, type ModelRequest } from "./types";
 
 const DEFAULT_RETRY_AFTER_MS = 2000;
 
 /**
- * The request for one agent step. Thinking is always on for this model, so there is deliberately no
- * `thinking`, `budget_tokens` or `temperature`, and no forced `tool_choice` (it returns a 400).
+ * The request for one agent step. Thinking is left at the model's default (adaptive), so there is deliberately
+ * no `thinking`, `budget_tokens` or `temperature`, and no forced `tool_choice` (it returns a 400).
  */
 export function buildParams(req: ModelRequest) {
   return {
@@ -14,11 +14,15 @@ export function buildParams(req: ModelRequest) {
     max_tokens: 4096,
     system: req.system,
     tools: req.tools.map((tool) => ({ ...tool, eager_input_streaming: true })),
-    // The session state rides as a trailing system message, so system, tools and history stay cacheable.
-    messages: [...req.messages, { role: "system", content: req.sessionNote }],
+    // The session state rides as a system message. The orchestrator saves it with the reply, so history is only
+    // ever appended to: a thinking block is rejected if anything before it changes.
+    messages: [...req.messages, ...noteToAppend(req.messages, req.sessionNote)],
     output_config: { effort: config.CLAUDE_EFFORT },
-    betas: ["server-side-fallback-2026-07-01"],
-    fallbacks: "default",
+    // Not on claude-sonnet-5-5: its fallback model rejects mid-conversation system messages.
+    ...(config.CLAUDE_MODEL !== "claude-sonnet-5-5" && {
+      betas: ["server-side-fallback-2026-07-01"],
+      fallbacks: "default" as const,
+    }),
   } satisfies Anthropic.Beta.MessageCreateParamsNonStreaming;
 }
 
