@@ -584,3 +584,21 @@ describe("review follow-ups", () => {
     expect(one(events, "turn.finished").outcome).toBe("failed");
   });
 });
+
+describe("preserved thinking: every request extends the one before it", () => {
+  // Opus 5.5 binds each thinking block to everything sent before it; deleting the old trailing note is a 400.
+  it("keeps each request, trailing session note included, as a prefix of the next, within and across turns", async () => {
+    const inner = new MockModelClient();
+    const spy = scripted((req) => inner.createTurn(req));
+    const d = makeDeps({ model: spy });
+    const sid = await d.store.create();
+    await play(d, sid, `Hi, I'm ${AVA.email}, order ${AVA.orderId}. I'd like a refund.`);
+    await play(d, sid, "thanks");
+
+    expect(spy.requests.length).toBeGreaterThanOrEqual(3);
+    const sent = spy.requests.map((r) => [...r.messages, { role: "system", content: r.sessionNote }]);
+    for (let i = 1; i < sent.length; i++) {
+      expect(sent[i]!.slice(0, sent[i - 1]!.length), `request ${i + 1}`).toEqual(sent[i - 1]);
+    }
+  });
+});

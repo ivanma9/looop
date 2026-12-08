@@ -205,17 +205,18 @@ async function execute(deps: AgentDeps, input: TurnInput, emitEvent: Emit, paren
   }
 
   /** One model call with a single rate-limit retry. Null means the turn already reported why it cannot continue. */
-  async function modelStep(): Promise<Anthropic.Beta.BetaMessage | null> {
+  async function modelStep(note: string): Promise<Anthropic.Beta.BetaMessage | null> {
     for (let attempt = 0; ; attempt++) {
       const started = Date.now();
       const t0 = performance.now();
       let streamed = "";
       startTimer();
+      const sent = recentMessages(messages); // the full history is persisted; only the request is trimmed
       try {
         const message = await model.createTurn({
           system: SYSTEM_PROMPT,
-          messages: recentMessages(messages), // the full history is persisted; only the request is trimmed
-          sessionNote: sessionNote(state, { interrupted, retracted, unchecked }),
+          messages: sent,
+          sessionNote: note,
           tools,
           signal: turn.signal,
           onText(delta) {
@@ -227,6 +228,9 @@ async function execute(deps: AgentDeps, input: TurnInput, emitEvent: Emit, paren
         });
         stopTimer();
         modelSteps++;
+        // Untrimmed, the history is append-only, so a dropped thinking block means something edited it: say so, drop_block would hide it.
+        const dropped = message.input_transformations?.filter((t) => "reason" in t && t.reason === "prefix_binding_mismatch") ?? [];
+        if (sent === messages && dropped.length > 0) log.error(new Error(JSON.stringify(dropped)), "thinking dropped: history was edited");
         const stepUsage = usageFromMessage(message, model.mocked);
         const stepCost = costUsd(model.model, stepUsage);
         addUsage(stepUsage, stepCost);
@@ -250,6 +254,7 @@ async function execute(deps: AgentDeps, input: TurnInput, emitEvent: Emit, paren
           continue;
         }
         if (err instanceof ModelError) {
+          log.error(err, "model step failed");
           if (err.kind === "timeout") fail("llm_timeout", "The model took too long to respond.", true);
           else if (err.kind === "rate_limited") fail("rate_limited", "The model is rate limited right now.", true, err.retryAfterMs);
           else if (err.kind === "refusal") fail("llm_unavailable", "The assistant couldn't answer that request.", false);
@@ -412,9 +417,14 @@ async function execute(deps: AgentDeps, input: TurnInput, emitEvent: Emit, paren
 
     let answered = false;
     steps: for (let step = 0; step < MAX_STEPS; step++) {
-      const message = await modelStep();
+      const note = sessionNote(state, { interrupted, retracted, unchecked });
+      const message = await modelStep(note);
       if (!message) break;
-      messages.push({ role: "assistant", content: message.content as Anthropic.Beta.BetaContentBlockParam[] });
+      // The note was the last thing the model saw before this reply: keep it, or the reply's thinking no longer matches the history.
+      messages.push(
+        { role: "system", content: note },
+        { role: "assistant", content: message.content as Anthropic.Beta.BetaContentBlockParam[] },
+      );
 
       const calls = message.content.filter((b): b is Anthropic.Beta.BetaToolUseBlock => b.type === "tool_use");
       if (calls.length === 0) {

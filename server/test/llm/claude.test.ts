@@ -25,7 +25,7 @@ describe("buildParams", () => {
       model: config.CLAUDE_MODEL,
       max_tokens: 4096,
       system: req.system,
-      betas: ["server-side-fallback-2026-07-01"],
+      betas: expect.arrayContaining(["server-side-fallback-2026-07-01"]),
       fallbacks: "default",
       output_config: { effort: config.CLAUDE_EFFORT },
     });
@@ -50,10 +50,16 @@ describe("buildParams", () => {
     expect(req.tools.every((t) => !("eager_input_streaming" in t))).toBe(true);
   });
 
-  it("never sends thinking, sampling parameters or a forced tool_choice", () => {
+  it("drops thinking blocks bound to trimmed history instead of failing the request", () => {
+    const params = buildParams(req);
+    expect(params.thinking).toEqual({ type: "adaptive", block_binding: { prefix_mismatch_behavior: "drop_block" } });
+    expect(params.betas).toContain("thinking-binding-controls-2026-08-01");
+  });
+
+  it("never sends a thinking budget, sampling parameters or a forced tool_choice", () => {
     const params = buildParams(req);
     expect(Object.keys(params)).toEqual(expect.arrayContaining(["model", "messages", "tools"]));
-    for (const key of ["thinking", "temperature", "top_p", "top_k", "tool_choice"]) {
+    for (const key of ["temperature", "top_p", "top_k", "tool_choice"]) {
       expect(Object.keys(params), key).not.toContain(key);
     }
     expect(JSON.stringify(params)).not.toContain("budget_tokens");
