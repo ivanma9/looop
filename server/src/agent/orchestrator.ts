@@ -27,7 +27,7 @@ import type { ToolRunResult } from "../tools/types";
 import type { TokenBudget } from "./budget";
 import { SYSTEM_PROMPT } from "./prompt";
 import type { SessionStore } from "./session-store";
-import { recentMessages, sessionNote, VERIFY_LOCK_AT } from "./state";
+import { recentMessages, sessionFacts, sessionNote, VERIFY_LOCK_AT } from "./state";
 
 export interface AgentDeps {
   store: SessionStore;
@@ -486,7 +486,8 @@ async function execute(deps: AgentDeps, input: TurnInput, emitEvent: Emit, paren
         // The verified profile is evidence too: a later turn may quote it without any tool running.
         const toolEvidence = state.customer ? [state.customer, ...toolOutputs] : toolOutputs;
         try {
-          verdict = await deps.grounding.check(draft, { chunks: hits, toolOutputs: toolEvidence }, signal);
+          const facts = sessionFacts(state, { retracted, unchecked });
+          verdict = await deps.grounding.check(draft, { chunks: hits, toolOutputs: toolEvidence, sessionFacts: facts }, signal);
           const groundingCost = verdict.usage ? costUsd(model.model, verdict.usage) : undefined;
           if (verdict.usage) addUsage(verdict.usage, groundingCost!);
           span("guardrail", "grounding", started, Math.round(performance.now() - t0), verdict, verdict.usage ? { usage: verdict.usage, costUsd: groundingCost } : {});

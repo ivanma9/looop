@@ -40,21 +40,38 @@ export const newState = (): AgentSessionState => ({
   chaos: ChaosConfig.parse({}),
 });
 
+type OnceNotes = {
+  interrupted?: AgentSessionState["interruptedAnswer"];
+  retracted?: AgentSessionState["retractedAnswer"];
+  unchecked?: AgentSessionState["uncheckedAnswer"];
+};
+
+const verificationLocked = (state: AgentSessionState) => (state.verifyNoMatch ?? 0) >= VERIFY_LOCK_AT;
+
+/**
+ * What the session note told the agent, in server wording, so the grounding check can tell a restatement from an invention.
+ * Never add customer- or model-written text (such as the interrupted answer): the checker treats these as true.
+ */
+export function sessionFacts(state: AgentSessionState, once: OnceNotes = {}): string[] {
+  const { customer, escalatedTicketId } = state;
+  return [
+    customer && `This session is verified as ${JSON.stringify(customer.name)}: the customer gave an email and order number that matched that account.`,
+    escalatedTicketId &&
+      `This conversation is already escalated to a human, ticket ${escalatedTicketId}. A human will follow up with the customer directly. No further refunds or account actions can be taken in this conversation.`,
+    verificationLocked(state) && "Identity checks are locked in this conversation only, not on any account. The assistant can offer to pass it to a human.",
+    once.retracted && "The assistant's previous answer was withdrawn because it could not be verified.",
+    once.unchecked && "The assistant's previous draft could not be checked, so it was not confirmed as an answer.",
+  ].filter((fact): fact is string => !!fact);
+}
+
 /** The JSON the model reads as the trailing system message. Rebuilt every step so a fresh verification shows up at once. */
-export function sessionNote(
-  state: AgentSessionState,
-  once: {
-    interrupted?: AgentSessionState["interruptedAnswer"];
-    retracted?: AgentSessionState["retractedAnswer"];
-    unchecked?: AgentSessionState["uncheckedAnswer"];
-  } = {},
-): string {
+export function sessionNote(state: AgentSessionState, once: OnceNotes = {}): string {
   return JSON.stringify({
     customer: state.customer,
     escalated: state.escalatedTicketId !== null,
     ...(once.interrupted && { interruptedAnswer: once.interrupted }),
     ...(once.retracted && { retractedAnswer: once.retracted }),
     ...(once.unchecked && { uncheckedAnswer: once.unchecked }),
-    ...((state.verifyNoMatch ?? 0) >= VERIFY_LOCK_AT && { verificationLocked: true }),
+    ...(verificationLocked(state) && { verificationLocked: true }),
   });
 }

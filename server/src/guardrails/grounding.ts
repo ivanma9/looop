@@ -1,10 +1,7 @@
-import type { PolicyHit } from "@looop/shared";
 import { latencyProfile, pick, type LatencyProfile, type ProfileName } from "../llm/latency";
-import type { GroundingChecker, GroundingVerdict } from "../llm/types";
+import type { Evidence, GroundingChecker, GroundingVerdict } from "../llm/types";
 import { wait } from "../llm/wait";
 import { contentWords, isClaim, numbersIn, splitSentences } from "./text";
-
-type Evidence = { chunks: PolicyHit[]; toolOutputs: unknown[] };
 
 /** Share of a claim's content words that must appear in the evidence. */
 const MIN_WORD_SUPPORT = 0.6;
@@ -13,6 +10,7 @@ const MIN_WORD_SUPPORT = 0.6;
  * Checks each claim sentence of an answer against this turn's retrieved text and tool outputs:
  * every number must appear in the evidence, and so must at least 60% of the content words.
  * Lexical, so it catches invented figures and off-topic claims, not subtle contradictions.
+ * Session facts are deliberately not evidence here: as a bag of words, "no refunds can be issued" would back "your refund is issued".
  */
 export class LexicalGroundingChecker implements GroundingChecker {
   private readonly profile: LatencyProfile;

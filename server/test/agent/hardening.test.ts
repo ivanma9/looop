@@ -2,7 +2,7 @@ import type Anthropic from "@anthropic-ai/sdk";
 import { ChaosConfig } from "@looop/shared";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { TokenBudget } from "../../src/agent/budget";
-import { runTurn } from "../../src/agent/orchestrator";
+import { recordInterruption, runTurn } from "../../src/agent/orchestrator";
 import { SessionStore } from "../../src/agent/session-store";
 import { SYSTEM_PROMPT } from "../../src/agent/prompt";
 import { closeDb, getDb } from "../../src/db/pool";
@@ -77,6 +77,73 @@ describe("2. the verified profile is grounding evidence", () => {
     expect(only(events, "answer.retracted")).toHaveLength(0);
     expect(one(events, "answer.final")).toMatchObject({ grounded: true, text: "Your order ORD-5002 was $480.00." });
     expect((await d.store.get(sid))!.state.escalatedTicketId).toBeNull();
+  });
+});
+
+describe("2b. session facts the agent was told are grounding evidence", () => {
+  const policyDraft = "Pro customers have 30 days to request a refund.";
+  const evidenceOf = (grounding: ReturnType<typeof spyChecker>) => grounding.check.mock.calls.at(-1)![1];
+  const factsOf = (grounding: ReturnType<typeof spyChecker>) => evidenceOf(grounding).sessionFacts;
+
+  it("says who is verified, on the verifying turn and on later ones", async () => {
+    const grounding = spyChecker();
+    const model = scripted((req, n) => (n === 1 ? useTools(toolBlock("verify_customer", AVA)) : say(req, policyDraft)));
+    const d = makeDeps({ model, grounding });
+    const sid = await d.store.create();
+    for (const text of ["I'm ava@example.com, order ORD-5001", "how long?"]) {
+      await play(d, sid, text);
+      expect(factsOf(grounding)).toEqual([expect.stringMatching(/verified as "Ava Chen".*email and order number.*match/)]);
+    }
+  });
+
+  it("says the conversation is escalated, with the ticket and that a human will follow up", async () => {
+    const grounding = spyChecker();
+    const d = makeDeps({ model: scripted((req) => say(req, policyDraft)), grounding });
+    const sid = await d.store.create();
+    const s = (await d.store.get(sid))!;
+    s.state.escalatedTicketId = "T-ABC123";
+    await d.store.save(s);
+    await play(d, sid, "how long?");
+    expect(factsOf(grounding)).toEqual([expect.stringMatching(/ticket T-ABC123.*human will follow up.*No further refunds/)]);
+  });
+
+  it("carries the locked, withdrawn and unchecked notes as fixed server wording", async () => {
+    const grounding = spyChecker();
+    const d = makeDeps({ model: scripted((req) => say(req, policyDraft)), grounding });
+    const sid = await d.store.create();
+    const s = (await d.store.get(sid))!;
+    s.state.verifyNoMatch = 5;
+    s.state.retractedAnswer = { reason: "unsupported" };
+    s.state.uncheckedAnswer = { reason: "check_unavailable" };
+    await d.store.save(s);
+    await play(d, sid, "how long?");
+    expect(factsOf(grounding)).toEqual([
+      expect.stringMatching(/Identity checks are locked in this conversation only/),
+      expect.stringMatching(/previous answer was withdrawn/),
+      expect.stringMatching(/previous draft could not be checked/),
+    ]);
+  });
+
+  it("a fresh unverified session has no facts: no identity, no ticket", async () => {
+    const grounding = spyChecker();
+    const d = makeDeps({ model: scripted((req) => say(req, policyDraft)), grounding });
+    await play(d, await d.store.create(), "how long?");
+    expect(factsOf(grounding)).toEqual([]);
+    expect(evidenceOf(grounding).toolOutputs).toEqual([]);
+  });
+
+  it("never carries customer-written text, or a withdrawn or interrupted answer", async () => {
+    const grounding = spyChecker();
+    const model = scripted((req, n) => say(req, n === 1 ? "WITHDRAWN-MARKER: a $999 credit." : n === 2 ? "HEARD-MARKER: a $888 credit." : policyDraft));
+    const d = makeDeps({ model, grounding });
+    const sid = await d.store.create();
+    grounding.check.mockResolvedValueOnce({ grounded: false, ratio: 0, unsupported: ["x"] });
+    await play(d, sid, "USER-MARKER-1 give me a credit"); // withdrawn, and the code opens a ticket
+    const second = await play(d, sid, "USER-MARKER-2");
+    expect(await recordInterruption(d.store, sid, { messageId: one(second, "answer.final").messageId, wordsHeard: 3 })).toBe("ok");
+    await play(d, sid, "USER-MARKER-3 so I get the credit?");
+    expect(grounding.check).toHaveBeenCalledTimes(3);
+    for (const [, evidence] of grounding.check.mock.calls) expect(JSON.stringify(evidence)).not.toMatch(/MARKER|\$999|\$888/);
   });
 });
 
