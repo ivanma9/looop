@@ -43,15 +43,18 @@ function isSupported(claim: string, numbers: Set<string>, words: Set<string>): b
 }
 
 // Titles and sections count as evidence so a "(Source: Doc › Section)" line checks out.
+// Failure records and notes are for the Claude checker: as bare words they would "support" the very action that failed ("refund", "issued").
 function evidenceText({ chunks, toolOutputs }: Evidence): string {
-  return [...chunks.map((c) => `${c.docTitle} › ${c.section}\n${c.text}`), ...toolOutputs.map(toText)].join("\n");
+  const outputs = toolOutputs.filter((o) => !["failed", "unconfirmed"].includes((o as { status?: unknown } | null)?.status as string));
+  return [...chunks.map((c) => `${c.docTitle} › ${c.section}\n${c.text}`), ...outputs.map(toText)].join("\n");
 }
 
 /** Tool outputs carry money as `…Cents` integers; render them as dollars so "$120.00" matches 12000. */
 function toText(value: unknown): string {
   let json: string;
   try {
-    json = JSON.stringify(value) ?? "";
+    // A note's wording ("…will follow up") would otherwise count as evidence words, and "note" stems to "not".
+    json = JSON.stringify(value, (key, v) => (key === "note" ? undefined : v)) ?? "";
   } catch {
     json = String(value);
   }

@@ -172,6 +172,7 @@ async function execute(deps: AgentDeps, input: TurnInput, emitEvent: Emit, paren
   const hits: PolicyHit[] = [];
   const searches: SearchPoliciesOutput[] = [];
   const toolOutputs: unknown[] = [];
+  const announcedTickets = new Set<string>();
   const stepTexts: string[] = [];
   const usage: Usage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, estimated: model.mocked };
   let cost = 0;
@@ -323,6 +324,11 @@ async function execute(deps: AgentDeps, input: TurnInput, emitEvent: Emit, paren
         toolFailed = true;
         emit({ type: "error", code: "tool_failed", message: finishedLabel(tool, r), retryable: true });
       }
+      // A failure is a fact the reply may report ("the system errored twice"); without it the checker retracts honest replies.
+      // Skip the model's own malformed calls and a gone client. A failed refund may still have committed, so it is only "unconfirmed".
+      if (r.error !== "aborted" && r.error !== "invalid_input") {
+        toolOutputs.push({ tool, status: tool === "issue_refund" ? "unconfirmed" : "failed", error: r.error, attempts: r.attempts, note: finishedLabel(tool, r) });
+      }
       const body =
         r.error === "verification_locked"
           ? { error: "verification locked — offer escalation" }
@@ -347,7 +353,9 @@ async function execute(deps: AgentDeps, input: TurnInput, emitEvent: Emit, paren
       state.escalatedTicketId = ticketId;
       escalatedNow = true;
       const reason = (args as { reason?: unknown } | null)?.reason;
-      emit({ type: "escalated", ticketId, reason: typeof reason === "string" ? reason : "Escalated by agent" });
+      announceEscalation(ticketId, typeof reason === "string" ? reason : "Escalated by agent");
+      toolOutputs.push({ ...(output as object), note: "An escalation ticket is open; a human support agent will follow up." });
+      return;
     } else if (tool === "search_policies") {
       const o = output as SearchPoliciesOutput;
       searches.push(o);
@@ -372,11 +380,18 @@ async function execute(deps: AgentDeps, input: TurnInput, emitEvent: Emit, paren
     toolOutputs.push(output);
   }
 
+  /** One banner per ticket per turn: a model-made ticket followed by a failed check is still one escalation. */
+  function announceEscalation(ticketId: string, reason: string) {
+    if (announcedTickets.has(ticketId)) return;
+    announcedTickets.add(ticketId);
+    emit({ type: "escalated", ticketId, reason });
+  }
+
   /** Opens a ticket from code (or reuses this session's), so the model never gets to answer what we can't back. */
   async function escalate(reason: string): Promise<string | null> {
     if (state.escalatedTicketId) {
       escalatedNow = true;
-      emit({ type: "escalated", ticketId: state.escalatedTicketId, reason });
+      announceEscalation(state.escalatedTicketId, reason);
       return state.escalatedTicketId;
     }
     const started = Date.now();
