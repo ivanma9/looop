@@ -1,18 +1,16 @@
-import type { PolicyHit } from "@looop/shared";
 import { latencyProfile, pick, type LatencyProfile, type ProfileName } from "../llm/latency";
-import type { GroundingChecker, GroundingVerdict } from "../llm/types";
+import type { Evidence, GroundingChecker, GroundingVerdict } from "../llm/types";
 import { wait } from "../llm/wait";
 import { contentWords, isClaim, numbersIn, splitSentences } from "./text";
-
-type Evidence = { chunks: PolicyHit[]; toolOutputs: unknown[] };
 
 /** Share of a claim's content words that must appear in the evidence. */
 const MIN_WORD_SUPPORT = 0.6;
 
 /**
- * Checks each claim sentence of an answer against this turn's retrieved text and tool outputs:
+ * Checks each claim sentence of an answer against the retrieved text and tool outputs the model was sent (this turn and earlier ones in the window):
  * every number must appear in the evidence, and so must at least 60% of the content words.
  * Lexical, so it catches invented figures and off-topic claims, not subtle contradictions.
+ * Session facts are deliberately not evidence here: as a bag of words, "no refunds can be issued" would back "your refund is issued".
  */
 export class LexicalGroundingChecker implements GroundingChecker {
   private readonly profile: LatencyProfile;
@@ -43,8 +41,10 @@ function isSupported(claim: string, numbers: Set<string>, words: Set<string>): b
 }
 
 // Titles and sections count as evidence so a "(Source: Doc › Section)" line checks out.
+// An earlier turn's refund or ticket is left out: as a bag of words it would back "I've just refunded it" as well as "it was refunded".
 function evidenceText({ chunks, toolOutputs }: Evidence): string {
-  return [...chunks.map((c) => `${c.docTitle} › ${c.section}\n${c.text}`), ...toolOutputs.map(toText)].join("\n");
+  const outputs = toolOutputs.filter((o) => !(o as { earlierTurn?: unknown } | null)?.earlierTurn);
+  return [...chunks.map((c) => `${c.docTitle} › ${c.section}\n${c.text}`), ...outputs.map(toText)].join("\n");
 }
 
 /** Tool outputs carry money as `…Cents` integers; render them as dollars so "$120.00" matches 12000. */

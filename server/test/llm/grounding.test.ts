@@ -162,6 +162,17 @@ describe("LexicalGroundingChecker: the 60% content-word rule", () => {
   });
 });
 
+describe("LexicalGroundingChecker: session facts are for the model checker only", () => {
+  // A bag of words cannot tell "no refunds can be issued" from "your refund is issued".
+  it("their words and numbers support nothing", async () => {
+    const sessionFacts = ["This conversation is escalated, ticket T-75. A human will follow up. No refunds can be issued."];
+    for (const answer of ["A human will follow up with your refund.", "Your $75 refund can be issued."]) {
+      const verdict = await checker.check(answer, { chunks: [], toolOutputs: [], sessionFacts }, signal);
+      expect(verdict, answer).toMatchObject({ grounded: false, unsupported: [answer] });
+    }
+  });
+});
+
 describe("LexicalGroundingChecker: edges", () => {
   it("empty and whitespace-only answers have no claims", async () => {
     expect(await check("")).toEqual({ grounded: true, ratio: 1, unsupported: [] });

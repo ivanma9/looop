@@ -1,5 +1,5 @@
 import type Anthropic from "@anthropic-ai/sdk";
-import { ChaosConfig, type TranscriptMessage } from "@looop/shared";
+import { ChaosConfig, type PolicyHit, type TranscriptMessage } from "@looop/shared";
 import type { SessionState } from "../tools/types";
 
 /** Tool-visible state plus what only the orchestrator needs. */
@@ -27,6 +27,47 @@ export function recentMessages(messages: Anthropic.Beta.BetaMessageParam[]): Ant
   return from === 0 ? messages : messages.slice(from);
 }
 
+/**
+ * Grounding evidence from the tool results in `messages`: what the model could read when it wrote its reply.
+ * Only server-written tool results count, never customer or assistant text. Failed results support nothing, as on the turn they ran,
+ * and neither does a search that was not confident: that turn escalated instead of answering.
+ * A tool input is model-written, so the only one kept is the email and order a verification confirmed.
+ * Actions from before the latest customer message are marked `earlierTurn`: they back "it was done", not "I just did it".
+ */
+export function toolEvidence(messages: Anthropic.Beta.BetaMessageParam[]): { chunks: PolicyHit[]; toolOutputs: unknown[] } {
+  const calls = new Map<string, Anthropic.Beta.BetaToolUseBlockParam>();
+  const chunks: PolicyHit[] = [];
+  const toolOutputs: unknown[] = [];
+  const thisTurn = messages.findLastIndex(isUserText);
+  for (const [i, m] of messages.entries()) {
+    if (!Array.isArray(m.content)) continue;
+    for (const b of m.content) {
+      if (m.role === "assistant" && b.type === "tool_use") calls.set(b.id, b);
+      if (m.role !== "user" || b.type !== "tool_result" || b.is_error || typeof b.content !== "string") continue;
+      const call = calls.get(b.tool_use_id);
+      let output: unknown;
+      try {
+        output = JSON.parse(b.content);
+      } catch {
+        continue;
+      }
+      if (!call || !output || typeof output !== "object") continue;
+      const o = output as Record<string, unknown>;
+      if (call.name === "search_policies") {
+        if (o.confident !== true || !Array.isArray(o.results)) continue;
+        // The same chunk often comes back on several turns: send the checker one copy.
+        for (const hit of o.results as PolicyHit[]) if (!chunks.some((c) => c.chunkId === hit.chunkId)) chunks.push(hit);
+      } else if (i < thisTurn && (call.name === "issue_refund" || call.name === "create_escalation_ticket")) {
+        toolOutputs.push({ earlierTurn: true, ...o });
+      } else {
+        toolOutputs.push(o);
+        if (call.name === "verify_customer" && o.verified === true) toolOutputs.push({ verifiedWith: call.input });
+      }
+    }
+  }
+  return { chunks, toolOutputs };
+}
+
 export interface Session {
   id: string;
   state: AgentSessionState;
@@ -40,21 +81,38 @@ export const newState = (): AgentSessionState => ({
   chaos: ChaosConfig.parse({}),
 });
 
+type OnceNotes = {
+  interrupted?: AgentSessionState["interruptedAnswer"];
+  retracted?: AgentSessionState["retractedAnswer"];
+  unchecked?: AgentSessionState["uncheckedAnswer"];
+};
+
+const verificationLocked = (state: AgentSessionState) => (state.verifyNoMatch ?? 0) >= VERIFY_LOCK_AT;
+
+/**
+ * What the session note told the agent, in server wording, so the grounding check can tell a restatement from an invention.
+ * Never add customer- or model-written text (such as the interrupted answer): the checker treats these as true.
+ */
+export function sessionFacts(state: AgentSessionState, once: OnceNotes = {}): string[] {
+  const { customer, escalatedTicketId } = state;
+  return [
+    customer && `This session is verified as ${JSON.stringify(customer.name)}: the customer gave an email and order number that matched that account.`,
+    escalatedTicketId &&
+      `This conversation is already escalated to a human, ticket ${escalatedTicketId}. A human will follow up with the customer directly. No further refunds or account actions can be taken in this conversation.`,
+    verificationLocked(state) && "Identity checks are locked in this conversation only, not on any account. The assistant can offer to pass it to a human.",
+    once.retracted && "The assistant's previous answer was withdrawn because it could not be verified.",
+    once.unchecked && "The assistant's previous draft could not be checked, so it was not confirmed as an answer.",
+  ].filter((fact): fact is string => !!fact);
+}
+
 /** The JSON the model reads as the trailing system message. Rebuilt every step so a fresh verification shows up at once. */
-export function sessionNote(
-  state: AgentSessionState,
-  once: {
-    interrupted?: AgentSessionState["interruptedAnswer"];
-    retracted?: AgentSessionState["retractedAnswer"];
-    unchecked?: AgentSessionState["uncheckedAnswer"];
-  } = {},
-): string {
+export function sessionNote(state: AgentSessionState, once: OnceNotes = {}): string {
   return JSON.stringify({
     customer: state.customer,
     escalated: state.escalatedTicketId !== null,
     ...(once.interrupted && { interruptedAnswer: once.interrupted }),
     ...(once.retracted && { retractedAnswer: once.retracted }),
     ...(once.unchecked && { uncheckedAnswer: once.unchecked }),
-    ...((state.verifyNoMatch ?? 0) >= VERIFY_LOCK_AT && { verificationLocked: true }),
+    ...(verificationLocked(state) && { verificationLocked: true }),
   });
 }
