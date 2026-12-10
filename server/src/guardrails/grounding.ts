@@ -41,9 +41,13 @@ function isSupported(claim: string, numbers: Set<string>, words: Set<string>): b
 }
 
 // Titles and sections count as evidence so a "(Source: Doc › Section)" line checks out.
-// An earlier turn's refund or ticket is left out: as a bag of words it would back "I've just refunded it" as well as "it was refunded".
+// Left out as bags of words: an earlier turn's refund or ticket would back "I've just refunded it" as well as "it was refunded",
+// and a failure record would "support" the very action that failed ("refund", "issued"). The Claude checker still gets both.
 function evidenceText({ chunks, toolOutputs }: Evidence): string {
-  const outputs = toolOutputs.filter((o) => !(o as { earlierTurn?: unknown } | null)?.earlierTurn);
+  const outputs = toolOutputs.filter((o) => {
+    const r = o as { earlierTurn?: unknown; status?: unknown } | null;
+    return !r?.earlierTurn && r?.status !== "failed" && r?.status !== "unconfirmed";
+  });
   return [...chunks.map((c) => `${c.docTitle} › ${c.section}\n${c.text}`), ...outputs.map(toText)].join("\n");
 }
 

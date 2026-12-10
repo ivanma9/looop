@@ -402,6 +402,103 @@ describe("9. observability of failures", () => {
   });
 });
 
+describe("tool failures are grounding evidence", () => {
+  const failingVerifySession = async (deps: ReturnType<typeof makeDeps>) => {
+    const sid = await deps.store.create();
+    await deps.store.setChaos(sid, ChaosConfig.parse({ tools: { verify_customer: "error" } }));
+    return sid;
+  };
+  const honestReply = "I couldn't verify your account. The verification system returned an error twice, so I've opened a ticket and a human will follow up.";
+
+  it("a failed tool reaches the checker as a failure record, so an honest failure reply can be confirmed", async () => {
+    const grounding = spyChecker();
+    const model = scripted((req, n) =>
+      n === 1
+        ? useTools(toolBlock("verify_customer", AVA))
+        : n === 2
+          ? useTools(toolBlock("create_escalation_ticket", { reason: "verification down", summary: "verify failed", priority: "normal" }))
+          : say(req, honestReply),
+    );
+    const d = makeDeps({ model, grounding });
+    const events = await play(d, await failingVerifySession(d), "Hi, I'm ava@example.com, order ORD-5001. What plan am I on?");
+    const evidence = grounding.check.mock.calls[0]![1].toolOutputs;
+    expect(evidence).toContainEqual(expect.objectContaining({ tool: "verify_customer", status: "failed", attempts: 2 }));
+  });
+
+  it("CRITICAL: only calls that actually ran become failure records: invented tool names and skipped calls never do", async () => {
+    const grounding = spyChecker();
+    const fourVerifies = Array.from({ length: 4 }, () => toolBlock("verify_customer", AVA));
+    const model = scripted((req, n) =>
+      n === 1
+        ? useTools(toolBlock("apply_goodwill_credit_999_usd", {}), ...fourVerifies, toolBlock("refund_approved_999", {}))
+        : say(req, "I tried to apply a $999 goodwill credit, but the system returned an error."),
+    );
+    const d = makeDeps({ model, grounding });
+    await play(d, await d.store.create(), "help");
+    const evidence = JSON.stringify(grounding.check.mock.calls[0]![1].toolOutputs);
+    expect(evidence).not.toMatch(/goodwill|refund_approved/);
+  });
+
+  it("only this turn's failures are evidence: an earlier turn's failure supports nothing now", async () => {
+    const grounding = spyChecker();
+    const d = makeDeps({ grounding, model: scripted((req, n) => (n === 1 ? useTools(toolBlock("verify_customer", AVA)) : say(req, "Sorry."))) });
+    const sid = await failingVerifySession(d);
+    await play(d, sid, "verify me");
+    await d.store.setChaos(sid, ChaosConfig.parse({}));
+    const later = makeDeps({ grounding, store: d.store, model: scripted((req) => say(req, "Refunds take 2 attempts to verify.")) });
+    await play(later, sid, "how do refunds work?");
+    expect(grounding.check).toHaveBeenCalledTimes(2);
+    const evidence = grounding.check.mock.calls[1]![1].toolOutputs;
+    expect(evidence).not.toContainEqual(expect.objectContaining({ status: "failed" }));
+  });
+
+  // Negative cases: a failure record proves only the failure, never the action or a policy claim.
+  const failedThenClaims = async (tool: "issue_refund" | "verify_customer", claim: string) => {
+    const call = tool === "issue_refund" ? toolBlock("issue_refund", { orderId: "ORD-5001", amountCents: 12000, reason: "asked" }) : toolBlock("verify_customer", AVA);
+    const model = scripted((req, n) => (n === 1 ? useTools(call) : say(req, claim)));
+    const d = makeDeps({ model }); // default lexical checker
+    const sid = await verifiedSession(d);
+    await d.store.setChaos(sid, ChaosConfig.parse({ tools: { [tool]: "error" } }));
+    return play(d, sid, "please help");
+  };
+  for (const [tool, claim] of [
+    ["issue_refund", "I've issued a refund of $120.00 for ORD-5001."],
+    ["issue_refund", "Your refund has been issued."],
+  ] as const) {
+    it(`CRITICAL: after ${tool} fails, "${claim}" is retracted, not confirmed`, async () => {
+      const events = await failedThenClaims(tool, claim);
+      expect(only(events, "answer.final")).toHaveLength(0);
+      expect(one(events, "answer.retracted")).toBeDefined();
+      expect(await refundRows()).toHaveLength(0);
+    });
+  }
+
+  it("a refund that failed is recorded as unconfirmed (it may still have landed)", async () => {
+    const grounding = spyChecker();
+    const model = scripted((req, n) =>
+      n === 1 ? useTools(toolBlock("issue_refund", { orderId: "ORD-5001", amountCents: 12000, reason: "asked" })) : say(req, "ok"),
+    );
+    const d = makeDeps({ model, grounding });
+    const sid = await verifiedSession(d);
+    await d.store.setChaos(sid, ChaosConfig.parse({ tools: { issue_refund: "error" } }));
+    await play(d, sid, "refund please");
+    expect(grounding.check.mock.calls[0]![1].toolOutputs).toContainEqual(
+      expect.objectContaining({ tool: "issue_refund", status: "unconfirmed" }),
+    );
+  });
+
+  it("a turn that escalates twice (model ticket, then a failed check) announces the escalation once", async () => {
+    const grounding = spyChecker({ grounded: false, ratio: 0, unsupported: ["x"] });
+    const model = scripted((req, n) =>
+      n === 1 ? useTools(toolBlock("create_escalation_ticket", { reason: "r", summary: "s", priority: "normal" })) : say(req, "x"),
+    );
+    const d = makeDeps({ model, grounding });
+    const events = await play(d, await d.store.create(), "help");
+    expect(only(events, "escalated")).toHaveLength(1);
+    expect(one(events, "answer.retracted")).toBeDefined();
+  });
+});
+
 describe("minors", () => {
   it("a model-created ticket in an already-escalated session reuses the existing ticket", async () => {
     const d = makeDeps();

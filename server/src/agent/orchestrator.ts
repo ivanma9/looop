@@ -171,6 +171,7 @@ async function execute(deps: AgentDeps, input: TurnInput, emitEvent: Emit, paren
   const tools = toolSchemasForModel() as unknown as Anthropic.Beta.BetaTool[];
   const hits: PolicyHit[] = [];
   const searches: SearchPoliciesOutput[] = [];
+  const announcedTickets = new Set<string>();
   const stepTexts: string[] = [];
   const usage: Usage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, estimated: model.mocked };
   let cost = 0;
@@ -322,10 +323,11 @@ async function execute(deps: AgentDeps, input: TurnInput, emitEvent: Emit, paren
         toolFailed = true;
         emit({ type: "error", code: "tool_failed", message: finishedLabel(tool, r), retryable: true });
       }
+      // attempts lets the reply (and the grounding check, via toolEvidence) say "it failed twice".
       const body =
         r.error === "verification_locked"
           ? { error: "verification locked — offer escalation" }
-          : { error: r.error, ...(r.detail && { detail: r.detail }) };
+          : { error: r.error, attempts: r.attempts, ...(r.detail && { detail: r.detail }) };
       return result(block.id, body, true);
     }
 
@@ -346,7 +348,7 @@ async function execute(deps: AgentDeps, input: TurnInput, emitEvent: Emit, paren
       state.escalatedTicketId = ticketId;
       escalatedNow = true;
       const reason = (args as { reason?: unknown } | null)?.reason;
-      emit({ type: "escalated", ticketId, reason: typeof reason === "string" ? reason : "Escalated by agent" });
+      announceEscalation(ticketId, typeof reason === "string" ? reason : "Escalated by agent");
     } else if (tool === "search_policies") {
       const o = output as SearchPoliciesOutput;
       searches.push(o);
@@ -370,11 +372,18 @@ async function execute(deps: AgentDeps, input: TurnInput, emitEvent: Emit, paren
     }
   }
 
+  /** One banner per ticket per turn: a model-made ticket followed by a failed check is still one escalation. */
+  function announceEscalation(ticketId: string, reason: string) {
+    if (announcedTickets.has(ticketId)) return;
+    announcedTickets.add(ticketId);
+    emit({ type: "escalated", ticketId, reason });
+  }
+
   /** Opens a ticket from code (or reuses this session's), so the model never gets to answer what we can't back. */
   async function escalate(reason: string): Promise<string | null> {
     if (state.escalatedTicketId) {
       escalatedNow = true;
-      emit({ type: "escalated", ticketId: state.escalatedTicketId, reason });
+      announceEscalation(state.escalatedTicketId, reason);
       return state.escalatedTicketId;
     }
     const started = Date.now();

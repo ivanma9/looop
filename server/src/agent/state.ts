@@ -1,5 +1,5 @@
 import type Anthropic from "@anthropic-ai/sdk";
-import { ChaosConfig, type PolicyHit, type TranscriptMessage } from "@looop/shared";
+import { ChaosConfig, ToolName, type PolicyHit, type TranscriptMessage } from "@looop/shared";
 import type { SessionState } from "../tools/types";
 
 /** Tool-visible state plus what only the orchestrator needs. */
@@ -27,9 +27,20 @@ export function recentMessages(messages: Anthropic.Beta.BetaMessageParam[]): Ant
   return from === 0 ? messages : messages.slice(from);
 }
 
+/** Error results for calls the server rejected or skipped without running them (see orchestrator.ts). */
+const NEVER_RAN = new Set([
+  "invalid_input",
+  "unknown_tool",
+  "skipped_escalating",
+  "step limit reached",
+  "turn token limit reached",
+  "skipped: too many tool calls in one step",
+]);
+
 /**
  * Grounding evidence from the tool results in `messages`: what the model could read when it wrote its reply.
- * Only server-written tool results count, never customer or assistant text. Failed results support nothing, as on the turn they ran,
+ * Only server-written tool results count, never customer or assistant text. A real call that failed this turn is a
+ * failure record (it backs "the system errored", never the action); earlier turns' failures support nothing,
  * and neither does a search that was not confident: that turn escalated instead of answering.
  * A tool input is model-written, so the only one kept is the email and order a verification confirmed.
  * Actions from before the latest customer message are marked `earlierTurn`: they back "it was done", not "I just did it".
@@ -43,7 +54,7 @@ export function toolEvidence(messages: Anthropic.Beta.BetaMessageParam[]): { chu
     if (!Array.isArray(m.content)) continue;
     for (const b of m.content) {
       if (m.role === "assistant" && b.type === "tool_use") calls.set(b.id, b);
-      if (m.role !== "user" || b.type !== "tool_result" || b.is_error || typeof b.content !== "string") continue;
+      if (m.role !== "user" || b.type !== "tool_result" || typeof b.content !== "string") continue;
       const call = calls.get(b.tool_use_id);
       let output: unknown;
       try {
@@ -53,6 +64,15 @@ export function toolEvidence(messages: Anthropic.Beta.BetaMessageParam[]): { chu
       }
       if (!call || !output || typeof output !== "object") continue;
       const o = output as Record<string, unknown>;
+      if (b.is_error) {
+        // This turn's failure is a fact the reply may report ("the system errored twice"); a failed refund may still have
+        // committed, so it is only "unconfirmed". The model's own malformed call is not a failure of ours.
+        // A name or a call that never ran is model text, not a server result.
+        if (i > thisTurn && ToolName.safeParse(call.name).success && !NEVER_RAN.has(o.error as string)) {
+          toolOutputs.push({ tool: call.name, status: call.name === "issue_refund" ? "unconfirmed" : "failed", error: o.error, attempts: o.attempts });
+        }
+        continue;
+      }
       if (call.name === "search_policies") {
         if (o.confident !== true || !Array.isArray(o.results)) continue;
         // The same chunk often comes back on several turns: send the checker one copy.
