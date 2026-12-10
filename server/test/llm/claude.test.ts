@@ -296,6 +296,15 @@ describe("ClaudeGroundingChecker (fake SDK)", () => {
     expect(parse).toHaveBeenCalledTimes(1);
   });
 
+  it("exempts announcing a lookup, but still checks promises and limits what an escalation supports", async () => {
+    const { sdk, parse } = fakeParse(parsed(true, []));
+    await run(sdk);
+    const { system } = parse.mock.calls[0]![0] as { system: string };
+    expect(system).toMatch(/about to look something up/);
+    expect(system).toMatch(/will give, change or refund something, or by when, is a promise: check it/);
+    expect(system).toMatch(/supports no outcome, amount or date/);
+  });
+
   it("lists the unsupported sentences and scales the ratio by the answer's sentence count", async () => {
     const verdict = await run(fakeParse(parsed(false, ["C."])).sdk);
     expect(verdict).toMatchObject({ grounded: false, ratio: 0.75, unsupported: ["C."] });
