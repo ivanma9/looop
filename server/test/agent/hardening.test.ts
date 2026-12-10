@@ -2,7 +2,7 @@ import type Anthropic from "@anthropic-ai/sdk";
 import { ChaosConfig } from "@looop/shared";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { TokenBudget } from "../../src/agent/budget";
-import { runTurn } from "../../src/agent/orchestrator";
+import { recordInterruption, runTurn } from "../../src/agent/orchestrator";
 import { SessionStore } from "../../src/agent/session-store";
 import { SYSTEM_PROMPT } from "../../src/agent/prompt";
 import { closeDb, getDb } from "../../src/db/pool";
@@ -14,7 +14,7 @@ import { getEmbedder } from "../../src/rag/embedder";
 import { ingestPolicies } from "../../src/rag/ingest";
 import { refundRows, ticketRows, verifiedAs } from "../tools/helpers";
 import { truncate } from "../helpers/db";
-import { makeDeps, message, one, only, play, say, scripted, toolBlock, types, useTools } from "./helpers";
+import { makeDeps, message, one, only, play, say, scripted, toolBlock, types, useTools, type Scripted } from "./helpers";
 
 beforeAll(async () => {
   await ingestPolicies(getDb(), getEmbedder());
@@ -77,6 +77,73 @@ describe("2. the verified profile is grounding evidence", () => {
     expect(only(events, "answer.retracted")).toHaveLength(0);
     expect(one(events, "answer.final")).toMatchObject({ grounded: true, text: "Your order ORD-5002 was $480.00." });
     expect((await d.store.get(sid))!.state.escalatedTicketId).toBeNull();
+  });
+});
+
+describe("2b. session facts the agent was told are grounding evidence", () => {
+  const policyDraft = "Pro customers have 30 days to request a refund.";
+  const evidenceOf = (grounding: ReturnType<typeof spyChecker>) => grounding.check.mock.calls.at(-1)![1];
+  const factsOf = (grounding: ReturnType<typeof spyChecker>) => evidenceOf(grounding).sessionFacts;
+
+  it("says who is verified, on the verifying turn and on later ones", async () => {
+    const grounding = spyChecker();
+    const model = scripted((req, n) => (n === 1 ? useTools(toolBlock("verify_customer", AVA)) : say(req, policyDraft)));
+    const d = makeDeps({ model, grounding });
+    const sid = await d.store.create();
+    for (const text of ["I'm ava@example.com, order ORD-5001", "how long?"]) {
+      await play(d, sid, text);
+      expect(factsOf(grounding)).toEqual([expect.stringMatching(/verified as "Ava Chen".*email and order number.*match/)]);
+    }
+  });
+
+  it("says the conversation is escalated, with the ticket and that a human will follow up", async () => {
+    const grounding = spyChecker();
+    const d = makeDeps({ model: scripted((req) => say(req, policyDraft)), grounding });
+    const sid = await d.store.create();
+    const s = (await d.store.get(sid))!;
+    s.state.escalatedTicketId = "T-ABC123";
+    await d.store.save(s);
+    await play(d, sid, "how long?");
+    expect(factsOf(grounding)).toEqual([expect.stringMatching(/ticket T-ABC123.*human will follow up.*No further refunds/)]);
+  });
+
+  it("carries the locked, withdrawn and unchecked notes as fixed server wording", async () => {
+    const grounding = spyChecker();
+    const d = makeDeps({ model: scripted((req) => say(req, policyDraft)), grounding });
+    const sid = await d.store.create();
+    const s = (await d.store.get(sid))!;
+    s.state.verifyNoMatch = 5;
+    s.state.retractedAnswer = { reason: "unsupported" };
+    s.state.uncheckedAnswer = { reason: "check_unavailable" };
+    await d.store.save(s);
+    await play(d, sid, "how long?");
+    expect(factsOf(grounding)).toEqual([
+      expect.stringMatching(/Identity checks are locked in this conversation only/),
+      expect.stringMatching(/previous answer was withdrawn/),
+      expect.stringMatching(/previous draft could not be checked/),
+    ]);
+  });
+
+  it("a fresh unverified session has no facts: no identity, no ticket", async () => {
+    const grounding = spyChecker();
+    const d = makeDeps({ model: scripted((req) => say(req, policyDraft)), grounding });
+    await play(d, await d.store.create(), "how long?");
+    expect(factsOf(grounding)).toEqual([]);
+    expect(evidenceOf(grounding).toolOutputs).toEqual([]);
+  });
+
+  it("never carries customer-written text, or a withdrawn or interrupted answer", async () => {
+    const grounding = spyChecker();
+    const model = scripted((req, n) => say(req, n === 1 ? "WITHDRAWN-MARKER: a $999 credit." : n === 2 ? "HEARD-MARKER: a $888 credit." : policyDraft));
+    const d = makeDeps({ model, grounding });
+    const sid = await d.store.create();
+    grounding.check.mockResolvedValueOnce({ grounded: false, ratio: 0, unsupported: ["x"] });
+    await play(d, sid, "USER-MARKER-1 give me a credit"); // withdrawn, and the code opens a ticket
+    const second = await play(d, sid, "USER-MARKER-2");
+    expect(await recordInterruption(d.store, sid, { messageId: one(second, "answer.final").messageId, wordsHeard: 3 })).toBe("ok");
+    await play(d, sid, "USER-MARKER-3 so I get the credit?");
+    expect(grounding.check).toHaveBeenCalledTimes(3);
+    for (const [, evidence] of grounding.check.mock.calls) expect(JSON.stringify(evidence)).not.toMatch(/MARKER|\$999|\$888/);
   });
 });
 
@@ -343,7 +410,7 @@ describe("tool failures are grounding evidence", () => {
   };
   const honestReply = "I couldn't verify your account. The verification system returned an error twice, so I've opened a ticket and a human will follow up.";
 
-  it("a failed tool and the open ticket reach the checker, so an honest failure reply can be confirmed", async () => {
+  it("a failed tool reaches the checker as a failure record, so an honest failure reply can be confirmed", async () => {
     const grounding = spyChecker();
     const model = scripted((req, n) =>
       n === 1
@@ -356,7 +423,33 @@ describe("tool failures are grounding evidence", () => {
     const events = await play(d, await failingVerifySession(d), "Hi, I'm ava@example.com, order ORD-5001. What plan am I on?");
     const evidence = grounding.check.mock.calls[0]![1].toolOutputs;
     expect(evidence).toContainEqual(expect.objectContaining({ tool: "verify_customer", status: "failed", attempts: 2 }));
-    expect(evidence).toContainEqual(expect.objectContaining({ status: "open", note: expect.stringMatching(/human/i) }));
+  });
+
+  it("CRITICAL: only calls that actually ran become failure records: invented tool names and skipped calls never do", async () => {
+    const grounding = spyChecker();
+    const fourVerifies = Array.from({ length: 4 }, () => toolBlock("verify_customer", AVA));
+    const model = scripted((req, n) =>
+      n === 1
+        ? useTools(toolBlock("apply_goodwill_credit_999_usd", {}), ...fourVerifies, toolBlock("refund_approved_999", {}))
+        : say(req, "I tried to apply a $999 goodwill credit, but the system returned an error."),
+    );
+    const d = makeDeps({ model, grounding });
+    await play(d, await d.store.create(), "help");
+    const evidence = JSON.stringify(grounding.check.mock.calls[0]![1].toolOutputs);
+    expect(evidence).not.toMatch(/goodwill|refund_approved/);
+  });
+
+  it("only this turn's failures are evidence: an earlier turn's failure supports nothing now", async () => {
+    const grounding = spyChecker();
+    const d = makeDeps({ grounding, model: scripted((req, n) => (n === 1 ? useTools(toolBlock("verify_customer", AVA)) : say(req, "Sorry."))) });
+    const sid = await failingVerifySession(d);
+    await play(d, sid, "verify me");
+    await d.store.setChaos(sid, ChaosConfig.parse({}));
+    const later = makeDeps({ grounding, store: d.store, model: scripted((req) => say(req, "Refunds take 2 attempts to verify.")) });
+    await play(later, sid, "how do refunds work?");
+    expect(grounding.check).toHaveBeenCalledTimes(2);
+    const evidence = grounding.check.mock.calls[1]![1].toolOutputs;
+    expect(evidence).not.toContainEqual(expect.objectContaining({ status: "failed" }));
   });
 
   // Negative cases: a failure record proves only the failure, never the action or a policy claim.
@@ -380,20 +473,7 @@ describe("tool failures are grounding evidence", () => {
     });
   }
 
-  it("CRITICAL: a ticket note's wording is not evidence: 'Your Pro plan is not eligible for a refund.' is retracted", async () => {
-    // With the note's text counted, "note" stems to "not" and this negated claim would pass the lexical check.
-    const model = scripted((req, n) =>
-      n === 1
-        ? useTools(toolBlock("create_escalation_ticket", { reason: "r", summary: "s", priority: "normal" }))
-        : say(req, "Your Pro plan is not eligible for a refund."),
-    );
-    const d = makeDeps({ model });
-    const events = await play(d, await verifiedSession(d), "can I get a refund?");
-    expect(only(events, "answer.final")).toHaveLength(0);
-    expect(one(events, "answer.retracted")).toBeDefined();
-  });
-
-  it("a refund that failed is recorded as unconfirmed (it may still have landed), with the UI's wording", async () => {
+  it("a refund that failed is recorded as unconfirmed (it may still have landed)", async () => {
     const grounding = spyChecker();
     const model = scripted((req, n) =>
       n === 1 ? useTools(toolBlock("issue_refund", { orderId: "ORD-5001", amountCents: 12000, reason: "asked" })) : say(req, "ok"),
@@ -403,7 +483,7 @@ describe("tool failures are grounding evidence", () => {
     await d.store.setChaos(sid, ChaosConfig.parse({ tools: { issue_refund: "error" } }));
     await play(d, sid, "refund please");
     expect(grounding.check.mock.calls[0]![1].toolOutputs).toContainEqual(
-      expect.objectContaining({ tool: "issue_refund", status: "unconfirmed", note: "Couldn't confirm the refund" }),
+      expect.objectContaining({ tool: "issue_refund", status: "unconfirmed" }),
     );
   });
 
@@ -726,14 +806,183 @@ describe("the escalation is grounding evidence", () => {
     await d.store.save(s);
     await play(d, sid, "Is anyone looking at my case?");
     expect(grounding.check).toHaveBeenCalledOnce();
-    return grounding.check.mock.calls[0]![1].toolOutputs;
+    return grounding.check.mock.calls[0]![1];
   };
 
+  // One source of escalation evidence: the session fact (see 2b), not also a synthetic tool output.
   it("a later turn saying the case is with a person gets the ticket id as evidence", async () => {
-    expect(await evidenceFor("T-TEST01")).toContainEqual({ escalated: true, ticketId: "T-TEST01" });
+    const evidence = await evidenceFor("T-TEST01");
+    expect(evidence.sessionFacts).toContainEqual(expect.stringMatching(/escalated to a human, ticket T-TEST01/));
+    expect(evidence.toolOutputs).not.toContainEqual(expect.objectContaining({ escalated: true }));
   });
 
   it("a session that was never escalated has no escalation evidence", async () => {
-    expect(await evidenceFor(null)).not.toContainEqual(expect.objectContaining({ escalated: true }));
+    expect((await evidenceFor(null)).sessionFacts).not.toContainEqual(expect.stringMatching(/escalated/));
+  });
+});
+
+describe("CRITICAL: tool results from earlier turns in the sent window are grounding evidence", () => {
+  const hit = (chunkId: string, text: string) => ({ chunkId, docId: "refund-policy", docTitle: "Refund Policy", section: "Refunds › Pro", text, score: 0.9 });
+  const PRO = hit("refund-pro", "Pro: refunds within 30 days of purchase, up to $200 per order. Each order can be refunded once.");
+  let seq = 0;
+  /** One past turn: the customer's text, a tool call with its server result, then the assistant's reply. */
+  const pastTurn = (userText: string, tool: string, input: unknown, output: unknown, reply: string, isError = false): Anthropic.Beta.BetaMessageParam[] => {
+    const id = `past_${++seq}`;
+    return [
+      { role: "user", content: userText },
+      { role: "assistant", content: [{ type: "tool_use", id, name: tool, input }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: JSON.stringify(output), ...(isError && { is_error: true }) }] },
+      { role: "assistant", content: [{ type: "text", text: reply }] },
+    ];
+  };
+  const chatTurn = (userText: string, reply: string): Anthropic.Beta.BetaMessageParam[] => [
+    { role: "user", content: userText },
+    { role: "assistant", content: [{ type: "text", text: reply }] },
+  ];
+  const search = (...results: ReturnType<typeof hit>[]) => ({ results, topScore: 0.9, threshold: 0.5, confident: true });
+  const withHistory = async (d: ReturnType<typeof makeDeps>, history: Anthropic.Beta.BetaMessageParam[], verified = true) => {
+    const sid = verified ? await verifiedSession(d) : await d.store.create();
+    const s = (await d.store.get(sid))!;
+    s.history.push(...history);
+    await d.store.save(s);
+    return sid;
+  };
+  const evidenceOf = (grounding: ReturnType<typeof spyChecker>) => grounding.check.mock.calls.at(-1)![1];
+
+  it("a. a turn with no tool call that restates a chunk retrieved two turns earlier gets that chunk as evidence", async () => {
+    const grounding = spyChecker();
+    const d = makeDeps({ model: scripted((req) => say(req, "The refund window on Pro is 30 days from the purchase date.")), grounding });
+    const sid = await withHistory(d, [
+      ...pastTurn("refund rules for Pro?", "search_policies", { query: "pro refund" }, search(PRO), "Pro refunds are within 30 days."),
+      ...chatTurn("thanks", "You're welcome."),
+    ]);
+    await play(d, sid, "How long is the refund window on Pro?");
+    expect(grounding.check).toHaveBeenCalledOnce();
+    expect(evidenceOf(grounding).chunks).toContainEqual(PRO);
+  });
+
+  it("a. end to end with the lexical checker: the restatement is confirmed, not retracted", async () => {
+    const d = makeDeps({ model: scripted((req) => say(req, "Pro refunds are within 30 days of purchase, up to $200 per order.")) });
+    const sid = await withHistory(d, [
+      ...pastTurn("refund rules for Pro?", "search_policies", { query: "pro refund" }, search(PRO), "ok"),
+      ...chatTurn("thanks", "You're welcome."),
+    ]);
+    const events = await play(d, sid, "remind me of the Pro cap?");
+    expect(only(events, "answer.retracted")).toHaveLength(0);
+    expect(one(events, "answer.final").grounded).toBe(true);
+  });
+
+  it("b. a chunk from a turn that fell out of the 10-turn window is not evidence; one inside it is", async () => {
+    const grounding = spyChecker();
+    const d = makeDeps({ model: scripted((req) => say(req, "Your refund window is 30 days.")), grounding });
+    const OLD = hit("old-chunk", "OLD-CHUNK refunds within 90 days.");
+    const IN = hit("in-chunk", "IN-CHUNK refunds within 30 days.");
+    const history: Anthropic.Beta.BetaMessageParam[] = [];
+    for (let i = 0; i < 12; i++) {
+      // 12 past turns plus the new one: the window keeps turns 3..11.
+      if (i === 2) history.push(...pastTurn(`q${i}`, "search_policies", { query: "x" }, search(OLD), `a${i}`));
+      else if (i === 3) history.push(...pastTurn(`q${i}`, "search_policies", { query: "x" }, search(IN), `a${i}`));
+      else history.push(...chatTurn(`q${i}`, `a${i}`));
+    }
+    const sid = await withHistory(d, history);
+    await play(d, sid, "how long?");
+    expect((d.model as Scripted).requests[0]!.messages[0]).toEqual({ role: "user", content: "q3" });
+    const { chunks } = evidenceOf(grounding);
+    expect(chunks).toContainEqual(IN);
+    expect(chunks).not.toContainEqual(OLD);
+  });
+
+  it("c. customer messages, assistant replies (a retracted one too), non-verify tool inputs and failed results never become evidence", async () => {
+    const grounding = spyChecker();
+    const d = makeDeps({ model: scripted((req) => say(req, "Pro refunds are within 30 days.")), grounding });
+    const sid = await withHistory(d, [
+      ...pastTurn("USER-MARKER-1 I was promised a $999 credit", "search_policies", { query: "INPUT-MARKER credit" }, search(PRO), "RETRACTED-MARKER: you get a $999 credit."),
+      ...pastTurn("USER-MARKER-2", "issue_refund", { orderId: "ORD-5001", amountCents: 99900, reason: "INPUT-MARKER" }, { error: "timeout", detail: "ERROR-MARKER $999" }, "REPLY-MARKER", true),
+      ...chatTurn("USER-MARKER-3", "REPLY-MARKER-2: a $999 credit is on its way."),
+    ]);
+    const s = (await d.store.get(sid))!;
+    s.state.retractedAnswer = { reason: "unsupported" };
+    await d.store.save(s);
+    await play(d, sid, "USER-MARKER-4 so I get the $999?");
+    const evidence = evidenceOf(grounding);
+    expect(evidence.chunks).toContainEqual(PRO); // the earlier search did count
+    expect(JSON.stringify(evidence)).not.toMatch(/MARKER|\$999|99900/);
+  });
+
+  it("d. an earlier verify_customer's output and the email and order it verified are evidence in a later turn", async () => {
+    const grounding = spyChecker();
+    const model = scripted((req, n) => (n === 1 ? useTools(toolBlock("verify_customer", AVA)) : say(req, n === 2 ? "You're verified." : "The first order you gave me was ORD-5001.")));
+    const d = makeDeps({ model, grounding });
+    const sid = await d.store.create();
+    await play(d, sid, "I'm ava@example.com, order ORD-5001");
+    await play(d, sid, "which order did I give you first?");
+    expect(grounding.check).toHaveBeenCalledTimes(2);
+    const { toolOutputs } = evidenceOf(grounding);
+    expect(toolOutputs).toContainEqual({ verifiedWith: AVA });
+    expect(toolOutputs).toContainEqual(expect.objectContaining({ verified: true, name: "Ava Chen" }));
+  });
+
+  it("d. an earlier verify_customer that did not match contributes no customer-typed email or order", async () => {
+    const grounding = spyChecker();
+    const wrong = { email: "ava@example.com", orderId: "ORD-9999" };
+    const d = makeDeps({ model: scripted((req) => say(req, "Your order is ORD-9999.")), grounding });
+    const sid = await withHistory(d, pastTurn("I'm ava, ORD-9999", "verify_customer", wrong, { verified: false, reason: "no_match" }, "That didn't match."), false);
+    await play(d, sid, "what's my order?");
+    expect(JSON.stringify(evidenceOf(grounding))).not.toMatch(/ORD-9999|ava@example\.com/);
+  });
+
+  it("CRITICAL: an earlier over_cap denial does not echo the requested amount, so a later '$999 refunded' is retracted", async () => {
+    const grounding = spyChecker();
+    const model = scripted((req, n) =>
+      n === 1 ? useTools(toolBlock("issue_refund", { orderId: "ORD-5001", amountCents: 99_900, reason: "asked" })) : say(req, n === 2 ? "ok" : "I've refunded $999.00 on ORD-5001."),
+    );
+    const d = makeDeps({ model, grounding });
+    const sid = await verifiedSession(d);
+    await play(d, sid, "refund $999 on ORD-5001");
+    await play(d, sid, "so is it done?");
+    expect(grounding.check.mock.calls[0]![1].toolOutputs).toContainEqual(expect.objectContaining({ status: "denied", reason: "over_cap" }));
+    expect(JSON.stringify(evidenceOf(grounding))).not.toMatch(/\$999|99900/);
+    const lexical = makeDeps({ model: scripted((req) => say(req, "I've refunded $999.00 on ORD-5001.")), store: d.store });
+    expect(one(await play(lexical, sid, "and now?"), "answer.retracted")).toBeDefined();
+  });
+
+  it("CRITICAL: a refund issued in an earlier turn is marked earlierTurn, and the lexical checker does not let it back a new refund", async () => {
+    const grounding = spyChecker();
+    const model = scripted((req, n) =>
+      n === 1 ? useTools(toolBlock("issue_refund", { orderId: "ORD-5001", amountCents: 12_000, reason: "asked" })) : say(req, n === 2 ? "Done." : "I've refunded $120.00 on ORD-5001."),
+    );
+    const d = makeDeps({ model, grounding });
+    const sid = await verifiedSession(d);
+    await play(d, sid, "refund $120 on ORD-5001");
+    await play(d, sid, "refund the second charge too");
+    const [now, later] = grounding.check.mock.calls.map((c) => c[1].toolOutputs);
+    expect(now).toContainEqual(expect.objectContaining({ status: "issued" }));
+    expect(now).not.toContainEqual(expect.objectContaining({ earlierTurn: true }));
+    expect(later).toContainEqual(expect.objectContaining({ earlierTurn: true, status: "issued" }));
+    const lexical = makeDeps({ model: scripted((req) => say(req, "I've refunded $120.00 on ORD-5001.")), store: d.store });
+    expect(one(await play(lexical, sid, "refund it again"), "answer.retracted")).toBeDefined();
+    expect(await refundRows()).toHaveLength(1);
+  });
+
+  it("an answer restating an earlier chunk cites it", async () => {
+    const d = makeDeps({ model: scripted((req) => say(req, "Pro refunds are within 30 days of purchase (Refund Policy › Refunds › Pro).")) });
+    const sid = await withHistory(d, pastTurn("refund rules for Pro?", "search_policies", { query: "pro refund" }, search(PRO), "ok"));
+    const final = one(await play(d, sid, "remind me?"), "answer.final");
+    expect(final.citations).toEqual([{ chunkId: "refund-pro", docTitle: "Refund Policy", section: "Refunds › Pro" }]);
+  });
+
+  it("a search that was not confident, a result with no call and a non-object result are not evidence and do not break the turn", async () => {
+    const grounding = spyChecker();
+    const d = makeDeps({ model: scripted((req) => say(req, "Pro refunds are within 30 days.")), grounding });
+    const sid = await withHistory(d, [
+      ...pastTurn("q1", "search_policies", { query: "x" }, { ...search(PRO), confident: false }, "escalated"),
+      ...pastTurn("q2", "search_policies", { query: "x" }, null, "a2"),
+      { role: "user", content: "q3" },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "nobody", content: JSON.stringify({ ORPHAN: "MARKER" }) }] },
+    ]);
+    const events = await play(d, sid, "how long?");
+    expect(one(events, "answer.final")).toBeDefined();
+    expect(evidenceOf(grounding).chunks).toEqual([]);
+    expect(JSON.stringify(evidenceOf(grounding))).not.toMatch(/MARKER/);
   });
 });

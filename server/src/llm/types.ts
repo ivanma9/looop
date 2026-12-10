@@ -42,10 +42,13 @@ export interface GroundingVerdict {
   usage?: Usage;
 }
 
+export interface Evidence {
+  chunks: PolicyHit[];
+  toolOutputs: unknown[];
+  /** Server-written statements about the session (see `sessionFacts`). The lexical checker ignores them. */
+  sessionFacts?: string[];
+}
+
 export interface GroundingChecker {
-  check(
-    answer: string,
-    evidence: { chunks: PolicyHit[]; toolOutputs: unknown[] },
-    signal: AbortSignal,
-  ): Promise<GroundingVerdict>;
+  check(answer: string, evidence: Evidence, signal: AbortSignal): Promise<GroundingVerdict>;
 }

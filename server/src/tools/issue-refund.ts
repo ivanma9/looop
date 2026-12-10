@@ -120,7 +120,7 @@ export const issueRefund: ToolDefinition<IssueRefundInput, IssueRefundOutput> = 
     if (amountCents > maxCents) {
       return deny(
         "over_cap",
-        `The most that can be refunded on ${orderId} is ${usd(maxCents)} (order total ${usd(order.amount_cents)}, ${order.tier} plan cap ${usd(rule.refundCapCents)}); ${usd(amountCents)} was requested.`,
+        `The most that can be refunded on ${orderId} is ${usd(maxCents)} (order total ${usd(order.amount_cents)}, ${order.tier} plan cap ${usd(rule.refundCapCents)}).`,
       );
     }
 

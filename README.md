@@ -82,7 +82,7 @@ Chat and voice run through the same orchestrator, tools, guardrails and session.
 1. The user's message is appended to the session; `turn.started`.
 2. The model streams a draft (`answer.delta`) and requests tools. Every tool call is validated against its schema, checked against session preconditions, run with a timeout and one retry, and streamed as `tool.started` / `tool.finished`.
 3. If retrieval comes back below the confidence threshold, the loop stops: a ticket is created in code and the user gets a fixed escalation message. The model never answers below the threshold.
-4. When the model finishes, the draft is checked against this turn's retrieved policy and tool outputs. It is then either confirmed (`answer.final`, with citations) or retracted and escalated (`answer.retracted`).
+4. When the model finishes, the draft is checked against the retrieved policy and tool outputs in the history the model was sent (this turn and the earlier turns in its 10-turn window), never against customer or assistant text. It is then either confirmed (`answer.final`, with citations) or retracted and escalated (`answer.retracted`).
 5. `turn.finished` reports latency, time to first token, tokens, cost and a confidence score. Every model call, tool call, retrieval and guardrail decision is also emitted as a `trace.span` for the drawer.
 
 ## RAG and chunking
