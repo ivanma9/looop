@@ -483,8 +483,12 @@ async function execute(deps: AgentDeps, input: TurnInput, emitEvent: Emit, paren
         const started = Date.now();
         const t0 = performance.now();
         const signal = AbortSignal.any([turn.signal, AbortSignal.timeout(deps.groundingTimeoutMs ?? GROUNDING_TIMEOUT_MS)]);
-        // The verified profile is evidence too: a later turn may quote it without any tool running.
-        const toolEvidence = state.customer ? [state.customer, ...toolOutputs] : toolOutputs;
+        // The verified profile and the escalation are evidence too: a later turn may state them without any tool running.
+        const toolEvidence = [
+          ...(state.customer ? [state.customer] : []),
+          ...(state.escalatedTicketId ? [{ escalated: true, ticketId: state.escalatedTicketId }] : []),
+          ...toolOutputs,
+        ];
         try {
           verdict = await deps.grounding.check(draft, { chunks: hits, toolOutputs: toolEvidence }, signal);
           const groundingCost = verdict.usage ? costUsd(model.model, verdict.usage) : undefined;

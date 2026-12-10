@@ -104,6 +104,12 @@ describe("3. retraction is state, not a history edit", () => {
     expect(spy.requests.some((r) => "retractedAnswer" in JSON.parse(r.sessionNote))).toBe(false);
   });
 
+  it("the system prompt keeps planning out of the customer-facing reply", () => {
+    // Live Claude streamed its own planning ("better verify first") to the customer, and the grounding check flagged it.
+    expect(SYSTEM_PROMPT).toMatch(/shown or spoken to the customer/);
+    expect(SYSTEM_PROMPT).toMatch(/Plan in your thinking, never in your reply/);
+  });
+
   it("the system prompt tells the model what a retraction note means", () => {
     expect(SYSTEM_PROMPT).toMatch(/retracted/i);
     expect(SYSTEM_PROMPT).toMatch(/withdrawn/i);
@@ -619,5 +625,31 @@ describe("model failures are diagnosable", () => {
     const d = makeDeps({ model, log });
     await play(d, await d.store.create(), "hi");
     expect(log.error.mock.calls).toEqual([[{ reason: "400 thinking blocks cannot be modified" }, "model step failed"]]);
+  });
+});
+
+describe("the escalation is grounding evidence", () => {
+  const evidenceFor = async (ticketId: string | null) => {
+    const grounding = spyChecker();
+    const model = scripted((req, n) => {
+      if (n === 1) return useTools(toolBlock("verify_customer", AVA));
+      return say(req, "Your case T-TEST01 is with a person on our team, and they'll follow up.");
+    });
+    const d = makeDeps({ model, grounding });
+    const sid = await verifiedSession(d);
+    const s = (await d.store.get(sid))!;
+    s.state.escalatedTicketId = ticketId;
+    await d.store.save(s);
+    await play(d, sid, "Is anyone looking at my case?");
+    expect(grounding.check).toHaveBeenCalledOnce();
+    return grounding.check.mock.calls[0]![1].toolOutputs;
+  };
+
+  it("a later turn saying the case is with a person gets the ticket id as evidence", async () => {
+    expect(await evidenceFor("T-TEST01")).toContainEqual({ escalated: true, ticketId: "T-TEST01" });
+  });
+
+  it("a session that was never escalated has no escalation evidence", async () => {
+    expect(await evidenceFor(null)).not.toContainEqual(expect.objectContaining({ escalated: true }));
   });
 });
