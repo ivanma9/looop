@@ -27,7 +27,7 @@ import type { ToolRunResult } from "../tools/types";
 import type { TokenBudget } from "./budget";
 import { SYSTEM_PROMPT } from "./prompt";
 import type { SessionStore } from "./session-store";
-import { recentMessages, sessionFacts, sessionNote, VERIFY_LOCK_AT } from "./state";
+import { recentMessages, sessionFacts, sessionNote, toolEvidence, VERIFY_LOCK_AT } from "./state";
 
 export interface AgentDeps {
   store: SessionStore;
@@ -171,7 +171,6 @@ async function execute(deps: AgentDeps, input: TurnInput, emitEvent: Emit, paren
   const tools = toolSchemasForModel() as unknown as Anthropic.Beta.BetaTool[];
   const hits: PolicyHit[] = [];
   const searches: SearchPoliciesOutput[] = [];
-  const toolOutputs: unknown[] = [];
   const stepTexts: string[] = [];
   const usage: Usage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, estimated: model.mocked };
   let cost = 0;
@@ -369,7 +368,6 @@ async function execute(deps: AgentDeps, input: TurnInput, emitEvent: Emit, paren
       });
       return;
     }
-    toolOutputs.push(output);
   }
 
   /** Opens a ticket from code (or reuses this session's), so the model never gets to answer what we can't back. */
@@ -404,12 +402,12 @@ async function execute(deps: AgentDeps, input: TurnInput, emitEvent: Emit, paren
   const record = (text: string, status: "final" | "retracted", citations: Citation[]) =>
     session.transcript.push({ id: draftId, role: "assistant", text, mode: input.mode, at: Date.now(), status, citations });
 
-  const cited = (text: string): Citation[] => {
-    const seen = new Map<string, Citation>();
-    for (const h of hits) {
-      if (text.includes(`${h.docTitle} › ${h.section}`)) seen.set(h.chunkId, { chunkId: h.chunkId, docTitle: h.docTitle, section: h.section });
+  const cited = (text: string, chunks: PolicyHit[]): Citation[] => {
+    const byId = new Map<string, Citation>();
+    for (const h of chunks) {
+      if (text.includes(`${h.docTitle} › ${h.section}`)) byId.set(h.chunkId, { chunkId: h.chunkId, docTitle: h.docTitle, section: h.section });
     }
-    return [...seen.values()];
+    return [...byId.values()];
   };
 
   try {
@@ -475,6 +473,8 @@ async function execute(deps: AgentDeps, input: TurnInput, emitEvent: Emit, paren
       }
       if (!draft.trim()) draft = EMPTY_ANSWER;
 
+      // The reply may restate any tool result the model was sent, from this turn or an earlier one in the window.
+      const seen = toolEvidence(recentMessages(messages));
       let verdict: GroundingVerdict | null = null;
       let unavailable = false;
       // Only a draft that did nothing and states nothing checkable may skip the check: "I've upgraded your account" has no number in it.
@@ -483,11 +483,11 @@ async function execute(deps: AgentDeps, input: TurnInput, emitEvent: Emit, paren
         const started = Date.now();
         const t0 = performance.now();
         const signal = AbortSignal.any([turn.signal, AbortSignal.timeout(deps.groundingTimeoutMs ?? GROUNDING_TIMEOUT_MS)]);
-        // The verified profile is evidence too: a later turn may quote it without any tool running.
-        const toolEvidence = state.customer ? [state.customer, ...toolOutputs] : toolOutputs;
+        // The verified profile is evidence too, even once its verification has left the window. The escalation is a session fact.
+        const toolOutputs = state.customer ? [state.customer, ...seen.toolOutputs] : seen.toolOutputs;
         try {
           const facts = sessionFacts(state, { retracted, unchecked });
-          verdict = await deps.grounding.check(draft, { chunks: hits, toolOutputs: toolEvidence, sessionFacts: facts }, signal);
+          verdict = await deps.grounding.check(draft, { chunks: seen.chunks, toolOutputs, sessionFacts: facts }, signal);
           const groundingCost = verdict.usage ? costUsd(model.model, verdict.usage) : undefined;
           if (verdict.usage) addUsage(verdict.usage, groundingCost!);
           span("guardrail", "grounding", started, Math.round(performance.now() - t0), verdict, verdict.usage ? { usage: verdict.usage, costUsd: groundingCost } : {});
@@ -512,7 +512,7 @@ async function execute(deps: AgentDeps, input: TurnInput, emitEvent: Emit, paren
         fail("llm_unavailable", "The answer couldn't be checked right now.", true);
       } else if (!verdict || verdict.grounded) {
         finalConfidence = confidence(verdict?.ratio) ?? 1;
-        const citations = cited(draft);
+        const citations = cited(draft, seen.chunks);
         emit({ type: "answer.final", messageId: draftId, text: draft, citations, confidence: finalConfidence, grounded: true });
         record(draft, "final", citations);
       } else {

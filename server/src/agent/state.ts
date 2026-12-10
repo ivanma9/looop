@@ -1,5 +1,5 @@
 import type Anthropic from "@anthropic-ai/sdk";
-import { ChaosConfig, type TranscriptMessage } from "@looop/shared";
+import { ChaosConfig, type PolicyHit, type TranscriptMessage } from "@looop/shared";
 import type { SessionState } from "../tools/types";
 
 /** Tool-visible state plus what only the orchestrator needs. */
@@ -25,6 +25,47 @@ export function recentMessages(messages: Anthropic.Beta.BetaMessageParam[]): Ant
   const starts = messages.flatMap((m, i) => (isUserText(m) ? [i] : []));
   const from = starts.at(-KEEP_USER_TURNS) ?? 0;
   return from === 0 ? messages : messages.slice(from);
+}
+
+/**
+ * Grounding evidence from the tool results in `messages`: what the model could read when it wrote its reply.
+ * Only server-written tool results count, never customer or assistant text. Failed results support nothing, as on the turn they ran,
+ * and neither does a search that was not confident: that turn escalated instead of answering.
+ * A tool input is model-written, so the only one kept is the email and order a verification confirmed.
+ * Actions from before the latest customer message are marked `earlierTurn`: they back "it was done", not "I just did it".
+ */
+export function toolEvidence(messages: Anthropic.Beta.BetaMessageParam[]): { chunks: PolicyHit[]; toolOutputs: unknown[] } {
+  const calls = new Map<string, Anthropic.Beta.BetaToolUseBlockParam>();
+  const chunks: PolicyHit[] = [];
+  const toolOutputs: unknown[] = [];
+  const thisTurn = messages.findLastIndex(isUserText);
+  for (const [i, m] of messages.entries()) {
+    if (!Array.isArray(m.content)) continue;
+    for (const b of m.content) {
+      if (m.role === "assistant" && b.type === "tool_use") calls.set(b.id, b);
+      if (m.role !== "user" || b.type !== "tool_result" || b.is_error || typeof b.content !== "string") continue;
+      const call = calls.get(b.tool_use_id);
+      let output: unknown;
+      try {
+        output = JSON.parse(b.content);
+      } catch {
+        continue;
+      }
+      if (!call || !output || typeof output !== "object") continue;
+      const o = output as Record<string, unknown>;
+      if (call.name === "search_policies") {
+        if (o.confident !== true || !Array.isArray(o.results)) continue;
+        // The same chunk often comes back on several turns: send the checker one copy.
+        for (const hit of o.results as PolicyHit[]) if (!chunks.some((c) => c.chunkId === hit.chunkId)) chunks.push(hit);
+      } else if (i < thisTurn && (call.name === "issue_refund" || call.name === "create_escalation_ticket")) {
+        toolOutputs.push({ earlierTurn: true, ...o });
+      } else {
+        toolOutputs.push(o);
+        if (call.name === "verify_customer" && o.verified === true) toolOutputs.push({ verifiedWith: call.input });
+      }
+    }
+  }
+  return { chunks, toolOutputs };
 }
 
 export interface Session {
